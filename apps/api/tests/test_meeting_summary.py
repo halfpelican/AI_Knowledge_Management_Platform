@@ -365,8 +365,13 @@ def test_post_for_a_meeting_deleted_after_its_run_is_requested_is_answered_with_
 ):
     """Named in D-143 and not closed: the run's transaction has committed, and the meeting goes,
     with that run, before the reply is read. The reply is read from the database, never built from
-    what the request held, so it is a 200 with no run, no summary and no items; and the run that
-    was to follow finds nothing and calls no provider."""
+    what the request held, so it is a 200 with no run, no summary and no items.
+
+    **What this does not show is the run.** Here the commit callback that starts it is held until
+    the capture ends, after the deletion, so the run finds no row and calls no provider. On a
+    server the callback fires as the run's transaction commits, before this deletion, so the run
+    may already have called the provider; whatever it writes goes with the meeting, because the
+    run and the deletion both lock the meeting's row first (D-143's security review, finding 1)."""
     meeting = with_a_summary_and_an_item(django_capture_on_commit_callbacks)
     calls_before = len(stub_ai_service.summarise_calls)
     seen = {}
@@ -385,6 +390,7 @@ def test_post_for_a_meeting_deleted_after_its_run_is_requested_is_answered_with_
     assert seen["runs"] == 2  # the regenerate's run had been written before the deletion
     assert response.status_code == 200, response.content
     assert response.json() == NOTHING_OF_THE_MEETING
+    # The test's ordering, not a server's: the callback ran after the deletion (the docstring).
     assert len(callbacks) == 1 and len(stub_ai_service.summarise_calls) == calls_before
     assert not MeetingSummary.objects.exists() and not ActionItem.objects.exists()
 
