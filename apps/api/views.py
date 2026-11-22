@@ -2111,7 +2111,8 @@ class MeetingDetailView(APIView):
 # the caller's scope and one that does not exist are one 404 (invariant 1). The three that write
 # then check ``contribute_content`` inside the method, after that lookup, as FR-10's routes and the
 # deletes check theirs (D-73's order): a permission class would answer 403 first and confirm the
-# meeting exists.
+# meeting exists. A meeting deleted after that lookup and before ``request_summary`` or
+# ``add_action_item`` locks its row is the same 404, word for word (D-143).
 
 
 def summary_response(request, view, meeting, *, too_short: bool = False):
@@ -2156,6 +2157,13 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
     A summary's failure is not an error of either route: the run is marked Unavailable and queued
     (NFR-20), and the body says so. There is no 503 here, because no provider call is made while
     the request is open.
+
+    **A meeting deleted between the POST's scoped lookup and the lock ``request_summary`` takes on
+    its row is the lookup's own 404, word for word** (D-143; until then an unhandled 500). Two
+    windows are named there and not closed, and neither raises: a too-short transcript's 422 is
+    decided before any lock, and the reply is read after the run's transaction commits. A meeting
+    deleted in either is answered from what is left of it, which is nothing: that 422, or a 200,
+    with no run, no summary and no items.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2174,6 +2182,10 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
         except TranscriptTooShort:
             # FR-16 Validation: "rejected rather than submitted". Nothing was sent or stored.
             return summary_response(request, self, meeting, too_short=True)
+        except Meeting.DoesNotExist:
+            # Deleted between the scoped lookup above and request_summary's lock on the row
+            # (D-143): the lookup's own 404, word for word. Nothing was written.
+            raise Http404(MEETING_NOT_FOUND_MESSAGE)
         return summary_response(request, self, meeting)
 
 
@@ -2202,6 +2214,12 @@ class MeetingActionItemsView(APIView):
     of 12 November found one account could add rows without end, and every reader of the meeting
     loads them all (D-125's third note). DRF checks the throttle in ``initial()``, before the
     meeting is looked up, so a 429 is the same for every id.
+
+    **A meeting deleted between the scoped lookup and the lock ``add_action_item`` takes on its row
+    is the lookup's own 404, word for word** (D-143; until then an unhandled 500), and no item is
+    written. Named there and not closed: the body is validated before that lock, so an ``owner_id``
+    sent for a meeting deleted by then is the 400 for an owner who cannot read it, since nobody
+    can.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2217,6 +2235,10 @@ class MeetingActionItemsView(APIView):
             item = add_action_item(meeting, by=request.user, **serializer.validated_data)
         except TooManyActionItems:
             return Response({"detail": ACTION_ITEM_LIMIT_MESSAGE}, status=status.HTTP_409_CONFLICT)
+        except Meeting.DoesNotExist:
+            # Deleted between the scoped lookup above and add_action_item's lock on the row
+            # (D-143): the lookup's own 404, word for word. No item was written.
+            raise Http404(MEETING_NOT_FOUND_MESSAGE)
         return Response(ActionItemSerializer(item).data, status=status.HTTP_201_CREATED)
 
 

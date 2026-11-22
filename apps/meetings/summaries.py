@@ -293,6 +293,10 @@ def request_summary(
     The run is started by ``transaction.on_commit``, so it never begins inside the caller's
     transaction: called from FR-09's ingestion, it starts only after the meeting and its chunks
     have committed, and not at all if they roll back.
+
+    Raises ``Meeting.DoesNotExist`` when the meeting was deleted between the caller's lookup and
+    the lock here, with nothing written. ``POST /api/meetings/{id}/summary`` answers its scoped
+    lookup's 404 for it (D-143).
     """
     # Imported here: the runner imports this module for ``run_summary``.
     from apps.meetings.summary_runner import start_summary_run
@@ -631,7 +635,9 @@ def add_action_item(meeting: Meeting, *, description: str, owner=None, due_date=
     after every item the meeting has. The meeting's row is locked for the position and the count,
     so two people adding at once get different positions and cannot pass the cap together.
     ``by`` is the person adding it, recorded as ``created_by``. Raises ``TooManyActionItems`` at
-    MAXIMUM_ACTION_ITEMS_PER_MEETING (the security review of 12 November, D-125's third note).
+    MAXIMUM_ACTION_ITEMS_PER_MEETING (the security review of 12 November, D-125's third note), and
+    ``Meeting.DoesNotExist`` when the meeting was deleted between the caller's lookup and the lock
+    here, with nothing written: the route answers its scoped lookup's 404 for it (D-143).
     """
     with transaction.atomic():
         locked = Meeting.objects.select_for_update().get(pk=meeting.pk)
