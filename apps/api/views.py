@@ -2636,6 +2636,11 @@ class DocumentClassificationView(APIView):
     200 ``{classification, department}``: ``department`` is the document's ``department`` column as
     it stands after the confirm or edit, re-read from the row, so the client never has to work out
     the effective department from the outcome (it is not in the classification object, D-72).
+
+    **A document deleted meanwhile is the scoped lookup's 404, word for word**, as on the classify
+    route above: deleted before the confirm takes its lock on the row (``confirm_classification``
+    then raises ``NotOnThisDocument``), or after the confirm commits and before this route re-reads
+    the department. Until D-143 the second answered an unhandled 500.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2654,7 +2659,11 @@ class DocumentClassificationView(APIView):
             return Response({"doc_type": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)
         except NotOnThisDocument:
             raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
-        document.refresh_from_db(fields=["department"])
+        try:
+            document.refresh_from_db(fields=["department"])
+        except Document.DoesNotExist:
+            # Deleted after the confirm committed and before this read (D-143): the same 404.
+            raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
         return Response(
             {"classification": classification_payload(analysis), "department": document.department}
         )

@@ -51,7 +51,7 @@ from apps.core.constants import (
     TOPIC_DIMENSION,
 )
 from apps.core.models import NAME_MAX_LENGTH
-from apps.documents.classification import classify_document_now
+from apps.documents.classification import classify_document_now, confirm_classification
 from apps.documents.deletion import delete_document
 from apps.documents.models import (
     ContentChunk,
@@ -677,6 +677,65 @@ def test_confirming_a_document_never_classified_is_the_same_404(session_client):
     response = confirm(session_client.client, document.id, doc_type=POLICY)
     assert response.status_code == 404
     assert response.json() == NOT_FOUND_BODY
+
+
+# --- A document deleted while its classification is confirmed (D-143) ---------------------------
+#
+# The classify route's two windows are tested above. The confirm route has the same two: FR-15's
+# delete can land after the scoped lookup and before the confirm locks the row, or after the confirm
+# commits and before the route re-reads the department. Each is the scoped lookup's 404, word for
+# word: the answer an id naming no document gets. The second answered an unhandled 500 until D-143.
+
+
+def test_a_document_deleted_before_its_classification_is_confirmed_is_the_scoped_404(
+    session_client, monkeypatch
+):
+    """The first window. ``confirm_classification`` finds no document under its lock and raises
+    ``NotOnThisDocument``, which the route has always mapped; nothing is written."""
+    document = make_document(session_client.user)
+    give_chunk(document)
+    assert classify(session_client.client, document.id).status_code == 200
+
+    def delete_then_confirm(target, **edits):
+        delete_document(target)
+        return confirm_classification(target, **edits)
+
+    monkeypatch.setattr("apps.api.views.confirm_classification", delete_then_confirm)
+
+    response = confirm(session_client.client, document.id, department="Operations")
+    unknown = confirm(session_client.client, uuid.uuid4(), department="Operations")
+
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND_BODY
+    assert left_behind(document.pk) == NOTHING_LEFT
+
+
+def test_a_document_deleted_after_its_classification_is_confirmed_and_before_the_reply_is_the_same_404(
+    session_client, monkeypatch
+):
+    """The second window (D-143). The confirm has committed its edit, and the document is deleted
+    before the route re-reads its department. The same 404, word for word, where the re-read's
+    ``Document.DoesNotExist`` went unhandled and the caller got a 500."""
+    document = make_document(session_client.user)
+    give_chunk(document)
+    assert classify(session_client.client, document.id).status_code == 200
+    seen = {}
+
+    def confirm_then_delete(target, **edits):
+        analysis = confirm_classification(target, **edits)
+        seen["department"] = Document.objects.get(pk=target.pk).department
+        delete_document(target)
+        return analysis
+
+    monkeypatch.setattr("apps.api.views.confirm_classification", confirm_then_delete)
+
+    response = confirm(session_client.client, document.id, department="Operations")
+    unknown = confirm(session_client.client, uuid.uuid4(), department="Operations")
+
+    assert seen["department"] == "Operations"  # the confirm had written its edit before the deletion
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND_BODY
+    assert left_behind(document.pk) == NOTHING_LEFT
 
 
 # --- Tags: accept or remove in a single action -------------------------------------------------
