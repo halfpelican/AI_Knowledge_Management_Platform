@@ -2486,8 +2486,8 @@ class DocumentReprocessView(APIView):
     row is the scoped lookup's 404, word for word** (D-143; until then an unhandled 500), with the
     slot released and nothing written. Named there and not closed: the checks above are answered
     from what the scoped lookup read. A document deleted before them is still the 409 if that read
-    said Indexed, and otherwise has no stored original, because its file goes when the deletion
-    commits, which is the 422.
+    said Indexed. Otherwise it is the 422 once its stored file has gone, which happens when the
+    deletion commits, and that same 404 while the file is still there.
 
     **It takes no body, and nothing reads one** (D-124). Before D-124, DRF's CSRF check read and
     parsed a JSON body sent here, up to Django's 2.5 MiB ``DATA_UPLOAD_MAX_MEMORY_SIZE``, before the
