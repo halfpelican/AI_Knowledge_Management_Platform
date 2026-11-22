@@ -20,13 +20,17 @@ the clause names; only its wording stops promising what identical bytes cannot g
 """
 
 import logging
+import uuid
 from pathlib import Path
 
 import pytest
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.base import ContentFile
 
+from apps.api import views
+from apps.api.ingestion_slot import ingestion_slot_key
 from apps.api.views import NO_STORED_ORIGINAL_MESSAGE
 from apps.core.constants import (
     DOCUMENT_EXTRACTION_FAILED,
@@ -36,7 +40,9 @@ from apps.core.constants import (
     MAXIMUM_EMBED_ATTEMPTS,
     SOURCE_TYPES,
 )
+from apps.documents.deletion import delete_document
 from apps.documents.models import ContentChunk, Document, ExtractedContent
+from apps.ingestion.documents import reprocess_document
 from apps.ingestion.tests.ai_doubles import ScriptedEmbedService, install
 
 UPLOAD_URL = "/api/documents"
@@ -353,3 +359,78 @@ def test_reprocessing_a_document_with_no_stored_original_is_a_422_and_is_logged(
     record = the_views_error(caplog)
     assert str(document.id) in record.getMessage() and "stored name ''" in record.getMessage()
     assert str(document.id) in error_log_file.read_text(encoding="utf-8")
+
+
+# --- A document deleted while it is reprocessed (D-143) ------------------------------------------
+#
+# FR-15's delete can land after the reprocess's scoped lookup. Each test runs the real
+# ``delete_document`` at the point it names. The first is the window D-143 closes; the second is one
+# it names and leaves.
+
+NOT_FOUND = {"detail": "No Document matches the given query."}
+
+
+def slot_is_free(user):
+    """Whether ``user``'s in-flight ingestion slot (D-85) is free."""
+    return cache.get(ingestion_slot_key(user)) is None
+
+
+def test_reprocessing_a_document_deleted_after_the_file_check_is_the_scoped_404_and_frees_the_slot(
+    session_client, employee, monkeypatch
+):
+    """Deleted after the route's own checks (the scope, the status and the stored original) and
+    before ``reprocess_document`` locks the row. The scoped lookup's 404, word for word: the answer
+    an id naming no document gets. Until D-143 the lock's ``Document.DoesNotExist`` went unhandled
+    and the caller got a 500. Nothing of the document is left, nothing was extracted, and the slot
+    the route took is free again."""
+    document = failed_document_with_an_original(employee)
+    chunk = earlier_attempts_chunk(document)
+    seen = {}
+
+    def delete_then_reprocess(target):
+        seen["held"] = not slot_is_free(session_client.user)
+        delete_document(target)
+        return reprocess_document(target)
+
+    monkeypatch.setattr("apps.api.views.reprocess_document", delete_then_reprocess)
+
+    response = reprocess(session_client.client, document.id)
+    unknown = reprocess(session_client.client, uuid.uuid4())
+
+    assert seen["held"] is True  # the deletion landed while the route held its slot
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND
+    assert not Document.objects.filter(pk=document.pk).exists()
+    assert not ContentChunk.objects.filter(pk=chunk.pk).exists()
+    assert not ExtractedContent.objects.exists()
+    assert slot_is_free(session_client.user)
+
+
+def test_reprocessing_a_document_deleted_before_the_file_check_is_the_no_original_422(
+    session_client, employee, monkeypatch
+):
+    """Named in D-143 and not closed: the deletion lands after the scoped lookup and before the
+    file check, and its stored file goes with it when the deletion commits. The document then has
+    no stored original, so the answer is that 422, which carries nothing of the document. Nothing
+    is extracted, and no slot is taken."""
+    document = failed_document_with_an_original(employee)
+    stored = Path(document.file_path.path)
+    looked_up = views.get_object_or_404
+
+    def look_up_then_delete(*args, **kwargs):
+        found = looked_up(*args, **kwargs)
+        delete_document(found)
+        # What the deletion does when it commits. A test's transaction never commits, so its
+        # commit callback never runs.
+        stored.unlink()
+        return found
+
+    monkeypatch.setattr("apps.api.views.get_object_or_404", look_up_then_delete)
+
+    response = reprocess(session_client.client, document.id)
+
+    assert response.status_code == 422, response.content
+    assert response.json() == {"detail": NO_STORED_ORIGINAL_MESSAGE}
+    assert not Document.objects.filter(pk=document.pk).exists()
+    assert not ExtractedContent.objects.exists()
+    assert slot_is_free(session_client.user)

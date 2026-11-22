@@ -2482,6 +2482,13 @@ class DocumentReprocessView(APIView):
     **Not covered:** a file removed between this check and that open still raises inside the
     transaction, which rolls back and answers 500.
 
+    **A document deleted between the checks here and the lock ``reprocess_document`` takes on its
+    row is the scoped lookup's 404, word for word** (D-143; until then an unhandled 500), with the
+    slot released and nothing written. Named there and not closed: the checks above are answered
+    from what the scoped lookup read. A document deleted before them is still the 409 if that read
+    said Indexed, and otherwise has no stored original, because its file goes when the deletion
+    commits, which is the 422.
+
     **It takes no body, and nothing reads one** (D-124). Before D-124, DRF's CSRF check read and
     parsed a JSON body sent here, up to Django's 2.5 MiB ``DATA_UPLOAD_MAX_MEMORY_SIZE``, before the
     403 and the 429. Now none is read at all, so the route needs no ceiling of its own. Waitress
@@ -2544,6 +2551,10 @@ class DocumentReprocessView(APIView):
             return Response(
                 {"detail": DUPLICATE_DOCUMENT_MESSAGE}, status=status.HTTP_409_CONFLICT
             )
+        except Document.DoesNotExist:
+            # Deleted between the checks above and reprocess_document's lock on the row (D-143):
+            # the scoped lookup's own 404, word for word. Nothing was written.
+            raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
         finally:
             release_ingestion_slot(request.user, token)
         return Response(ingestion_body(outcome), status=outcome.http_status)

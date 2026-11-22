@@ -173,6 +173,10 @@ def reprocess_document(document: Document) -> IngestionOutcome:
     successfully in the meantime, that restore collides and raises IntegrityError,
     which the view answers 409 — the truthful answer, since an indexed copy now
     exists.
+
+    Raises ``Document.DoesNotExist`` when the document was deleted between the
+    caller's lookup and the lock here, with nothing written. The view answers its
+    scoped lookup's 404 for it (D-143).
     """
     with transaction.atomic():
         # Locked for the duration: two retries of the same document would otherwise
