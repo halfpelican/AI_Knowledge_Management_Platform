@@ -931,7 +931,9 @@ class ActionItemWriteSerializer(serializers.Serializer):
     item, its passages and the meeting's title, and the automatic match already refuses anyone
     outside the meeting's scope (apps/meetings/owners.py). The refusal discloses nothing the
     caller lacks: an Employee can reach only meetings every role can read (D-66), so only an
-    Administrator, who reads every user's role through FR-05, is ever refused.
+    Administrator, who reads every user's role through FR-05, is ever refused. The one exception
+    is a meeting deleted after the route's scoped lookup and before this check, which nobody can
+    read, so either role is refused for any owner; that says nothing about the owner (D-143).
 
     ``due_date`` is a date or null. A PATCH that sends none of the three is a 400: there would be
     nothing to change, and the item would still be marked edited. The validated data carries

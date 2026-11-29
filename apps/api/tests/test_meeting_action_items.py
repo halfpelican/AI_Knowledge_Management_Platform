@@ -17,6 +17,7 @@ from datetime import date
 import pytest
 
 from apps.accounts.models import RolePermission
+from apps.api import views
 from apps.api.serializers import OWNER_CANNOT_SEE_MEETING_MESSAGE
 from apps.api.views import ACTION_ITEM_LIMIT_MESSAGE
 from apps.core.constants import (
@@ -26,7 +27,9 @@ from apps.core.constants import (
     MAXIMUM_ACTION_ITEMS_PER_MEETING,
     ROLE_NAMES,
 )
+from apps.meetings.deletion import delete_meeting
 from apps.meetings.models import ActionItem, Meeting
+from apps.meetings.summaries import add_action_item
 from apps.meetings.tests.summary_builders import TITLE, action, draft, summarised, transcript
 
 pytestmark = pytest.mark.django_db
@@ -237,6 +240,65 @@ def test_an_added_item_is_listed_after_the_extracted_ones(session_client, django
     assert [(item["description"], item["origin"]) for item in listed] == [
         ("Extracted first", "ai"), ("Extracted second", "ai"), ("Added by hand", "user"),
     ]
+
+
+# --- A meeting deleted while an item is added (D-143) ------------------------------------------------
+#
+# D-99's delete can land after the add's scoped lookup. Each test runs the real ``delete_meeting`` at
+# the point it names. The first is the window D-143 closes; the second is one it names and leaves.
+
+
+def test_adding_to_a_meeting_deleted_before_the_item_is_written_is_the_scoped_404_and_writes_nothing(
+    session_client, monkeypatch
+):
+    """Deleted after the scoped lookup, the permission check and the body's validation, before
+    ``add_action_item`` locks the row. The lookup's own 404, word for word: the answer an id naming
+    no meeting gets. Until D-143 the lock's ``Meeting.DoesNotExist`` went unhandled and the caller
+    got a 500. No item is written."""
+    meeting = a_meeting()
+    an_item(meeting)  # an item the deletion takes with the meeting
+    body = {"description": "Book the boardroom"}
+
+    def delete_then_add(target, **fields):
+        delete_meeting(target)
+        return add_action_item(target, **fields)
+
+    monkeypatch.setattr("apps.api.views.add_action_item", delete_then_add)
+
+    response = session_client.client.post(items_url(meeting.id), body, format="json")
+    unknown = session_client.client.post(items_url(uuid.uuid4()), body, format="json")
+
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND
+    assert not ActionItem.objects.exists()
+
+
+def test_an_owner_sent_for_a_meeting_deleted_before_the_body_is_read_is_the_owners_400(
+    session_client, monkeypatch, administrator
+):
+    """Named in D-143 and not closed: the body is validated before any lock, and an ``owner_id`` is
+    checked against the meeting's scope as it then stands. Nobody can read a meeting deleted by
+    then, so the answer is the 400 for an owner who cannot, from either role. It carries nothing of
+    the meeting, and no item is written."""
+    meeting = a_meeting()
+    an_item(meeting)
+    permitted = views.require_contribute_content
+
+    def permit_then_delete(request, view):
+        permitted(request, view)
+        delete_meeting(meeting)
+
+    monkeypatch.setattr("apps.api.views.require_contribute_content", permit_then_delete)
+
+    response = session_client.client.post(
+        items_url(meeting.id),
+        {"description": "Book the boardroom", "owner_id": str(administrator.id)},
+        format="json",
+    )
+
+    assert response.status_code == 400, response.content
+    assert response.json() == {"owner_id": [OWNER_CANNOT_SEE_MEETING_MESSAGE]}
+    assert not ActionItem.objects.exists()
 
 
 # --- PATCH: "all editable" -------------------------------------------------------------------------
