@@ -35,7 +35,10 @@ and D-53 kept the half that was: there must not be two *copies* of the predicate
 row is now read through ``scoping.scoped_documents`` and ``scoping.scoped_meetings``, the one
 place the source predicate is written, and the keyword search reads it through the same
 helpers. While D-47's cascade holds, the chunk and the source agree and nothing changes.
-Where they disagree, which ``bulk_create(update_conflicts=True)`` or raw SQL can cause, the
+They can disagree after a write that goes around the cascade. ``apps/core/visibility.py``
+lists those writes: raw SQL, ``_base_manager``, a queryset built by hand, ``loaddata``, a
+direct ``save_base()`` call, a data migration's historical model, and a direct chunk write.
+``bulk_create(update_conflicts=True)`` was one too, until D-144. Where they disagree, the
 source is dropped from the panel exactly as a source row that has gone is dropped. That is
 the direction D-53 settled: returning less is a usability defect, and returning more is a
 disclosure.

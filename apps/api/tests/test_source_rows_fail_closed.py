@@ -25,8 +25,13 @@ source rows, asserting each carries the predicate". This is that test, in three 
 3. **Every source-returning route fails closed on a disagreement.** The fixture builds the
    state D-53 is about: a source whose own row says Administrator-only while its chunks are
    stamped for both roles. That state is unreachable through any shipped write path while
-   D-47's cascade holds; ``bulk_create(update_conflicts=True)`` and raw SQL reach it, and here a
-   plain ``ContentChunk`` UPDATE does, because that model carries no cascade. From an Employee
+   D-47's cascade holds. Writes that go around the cascade reach it, and
+   ``apps/core/visibility.py`` lists them: raw SQL and ``psql``, ``_base_manager``, any other
+   queryset not built from the cascading one (``QuerySet(model=Document)``), deserialization's
+   raw save (``loaddata``), a direct ``save_base()`` call, a data migration's historical
+   model, and a direct write to a chunk's own column. That last is how this fixture builds
+   the state: a plain ``ContentChunk`` UPDATE, because that model carries no cascade.
+   ``bulk_create(update_conflicts=True)`` reached the state too, until D-144. From an Employee
    session each route must not disclose the source: absent from a list, 404 on a detail. Each
    absence has its mirror — the Administrator, whom the source admits, is shown it — so a
    route returning nothing to anybody cannot pass.
