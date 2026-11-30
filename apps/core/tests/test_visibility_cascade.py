@@ -31,6 +31,7 @@ from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.db import connection, transaction
 from django.test.utils import CaptureQueriesContext
+from django.utils.deprecation import RemovedInDjango60Warning
 
 import apps.core.visibility as visibility
 from apps.ai.testing import STUB_EMBEDDING_MODEL
@@ -1042,3 +1043,80 @@ def test_a_save_given_update_fields_as_an_iterator_not_naming_the_column_succeed
 
     assert type(source).objects.get(pk=source.pk).title == "Renamed by a save"
     assert assert_every_chunk_carries_its_sources_scope(source) == BOTH_ROLES
+
+
+# --- save()'s arguments given positionally (D-144's third round) ---------------------------
+#
+# Django 5.2 still accepts ``save(force_insert, force_update, using, update_fields)``
+# positionally, with a deprecation warning. The mixin read ``update_fields`` from the keywords
+# alone, so a positional one went unseen. That hole dated from D-47's override and was found
+# during D-144's second round. Each call below is checked for Django's warning, which the
+# mixin now emits itself because it passes only keywords on.
+
+POSITIONAL_SAVE_WARNING = r"Passing positional arguments to save\(\) is deprecated"
+
+
+def other_status(source):
+    """A status from the source's own vocabulary that it does not hold now."""
+    choices = type(source)._meta.get_field("status").choices
+    return next(value for value, _ in choices if value != source.status)
+
+
+def test_a_positional_update_fields_not_naming_the_column_leaves_the_chunks_at_the_stored_scope(
+    source,
+):
+    """The hole itself: a stale instance must not push its wider scope onto the chunks.
+
+    The source is narrowed through a cascading write elsewhere, so its row and its chunks say
+    Administrator-only while this instance still holds both roles in memory. Saving it with
+    ``update_fields`` given positionally as ``["status"]`` makes Django write only the status.
+    A mixin that did not see that ``update_fields`` cascaded the instance's wider scope,
+    leaving the chunks wider than their source. The status changes too, so the save is seen to
+    have happened.
+    """
+    type(source).objects.filter(pk=source.pk).update(visible_to_roles=ADMINISTRATOR_ONLY)
+    assert source.visible_to_roles == BOTH_ROLES  # this instance is now stale
+    source.status = new_status = other_status(source)
+
+    with pytest.warns(RemovedInDjango60Warning, match=POSITIONAL_SAVE_WARNING):
+        source.save(False, False, None, ["status"])
+
+    assert type(source).objects.get(pk=source.pk).status == new_status
+    assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY
+
+
+def test_a_positional_update_fields_naming_the_column_cascades(source):
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    with pytest.warns(RemovedInDjango60Warning, match=POSITIONAL_SAVE_WARNING):
+        source.save(False, False, None, [VISIBILITY_FIELD])
+
+    assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY
+
+
+def test_a_save_argument_given_positionally_and_by_keyword_raises_and_writes_nothing(source):
+    """Django's own error and message, raised before anything is written."""
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    with pytest.raises(
+        TypeError, match=r"Model\.save\(\) got multiple values for argument 'update_fields'"
+    ), pytest.warns(RemovedInDjango60Warning, match=POSITIONAL_SAVE_WARNING):
+        source.save(False, False, None, ["status"], update_fields=[VISIBILITY_FIELD])
+
+    assert type(source).objects.get(pk=source.pk).visible_to_roles == BOTH_ROLES
+    assert stamps_of(source) == [BOTH_ROLES, BOTH_ROLES]
+
+
+def test_too_many_positional_save_arguments_raise_and_write_nothing(source):
+    """Django's own error and message. Without the check, the fifth argument would be dropped
+    and the save would go ahead and cascade."""
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    with pytest.raises(
+        TypeError,
+        match=r"Model\.save\(\) takes from 1 to 5 positional arguments but 6 were given",
+    ), pytest.warns(RemovedInDjango60Warning, match=POSITIONAL_SAVE_WARNING):
+        source.save(False, False, None, [VISIBILITY_FIELD], "one argument too many")
+
+    assert type(source).objects.get(pk=source.pk).visible_to_roles == BOTH_ROLES
+    assert stamps_of(source) == [BOTH_ROLES, BOTH_ROLES]

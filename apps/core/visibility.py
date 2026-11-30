@@ -94,6 +94,13 @@ raw SQL, ``psql``                                            no
 
 ``update_or_create`` cascades because it ends in ``save()``.
 
+Django 5.2 still accepts ``save()``'s arguments positionally, with a deprecation warning. The
+mixin reads them as the keywords they stand for, so each ``save`` row above holds for both
+spellings. That is new in D-144: until then the guard read ``update_fields`` from the keywords
+alone, so ``save(False, False, None, ["status"])`` on a stale instance pushed its wider
+in-memory scope onto the chunks while Django wrote only ``status``. The hole dated from
+D-47's override, and D-144's second round found and measured it.
+
 **``bulk_update()`` cascades BY ACCIDENT, not by design, and that is worth knowing rather
 than relying on.** Django implements it internally as ``self.filter(pk__in=pks).update(
 **kwargs)`` — so it inherits ``VisibilityCascadeQuerySet.update`` for free. The coverage is
@@ -157,12 +164,23 @@ a different route. The remedy for a known disagreement is ``restamp_chunks`` bel
 directly.
 """
 
+import warnings
 from collections import defaultdict
 
 from django.apps import apps as installed_apps
 from django.db import models, transaction
+from django.utils.deprecation import RemovedInDjango60Warning
 
 VISIBILITY_FIELD = "visible_to_roles"
+
+# ``Model.save()``'s parameters in the order Django 5.2 still accepts them positionally, with
+# the defaults its duplicate check compares against: ``Model._parse_save_params`` (D-144).
+_SAVE_PARAMETERS = {
+    "force_insert": False,
+    "force_update": False,
+    "using": None,
+    "update_fields": None,
+}
 
 
 def _chunk_model():
@@ -382,6 +400,34 @@ class VisibilityCascadeMixin:
     visibility_source_type: str = ""
 
     def save(self, *args, **kwargs):
+        """Save, then re-stamp this source's chunks if the save wrote ``visible_to_roles``.
+
+        Arguments given positionally are read as the keywords they stand for, in Django's own
+        order, before anything looks at them, and only keywords are passed on. The hole this
+        closed dated from D-47's override, and D-144's second round found and measured it.
+        The guard below read ``update_fields`` from the keywords alone, so
+        ``save(False, False, None, ["status"])`` on a stale instance pushed its wider
+        in-memory scope onto the chunks while Django wrote only ``status``.
+        """
+        if args:
+            # D-144: Django 5.2 still accepts save()'s arguments positionally, deprecated.
+            # They are read here with Django's warning, order and errors, and passed on as
+            # keywords, so the guard sees a positional update_fields. RemovedInDjango60Warning:
+            # remove this block when Django removes positional arguments.
+            warnings.warn(
+                "Passing positional arguments to save() is deprecated",
+                RemovedInDjango60Warning,
+                stacklevel=2,
+            )
+            if len(args) > len(_SAVE_PARAMETERS):
+                raise TypeError(
+                    f"Model.save() takes from 1 to {len(_SAVE_PARAMETERS) + 1} positional "
+                    f"arguments but {len(args) + 1} were given"
+                )
+            for name, value in zip(_SAVE_PARAMETERS, args):
+                if kwargs.get(name, _SAVE_PARAMETERS[name]) is not _SAVE_PARAMETERS[name]:
+                    raise TypeError(f"Model.save() got multiple values for argument '{name}'")
+                kwargs[name] = value
         update_fields = kwargs.get("update_fields")
         if update_fields is not None:
             # Read once and forwarded as a list: Django iterates it again, and an iterator
@@ -393,13 +439,13 @@ class VisibilityCascadeMixin:
             # ``save(update_fields=["status"])`` is how ingestion advances a document, and
             # cascading from that instance would push a possibly outdated scope onto rows
             # that were correct. The cascade mirrors what the save wrote, exactly.
-            return super().save(*args, **kwargs)
+            return super().save(**kwargs)
         with transaction.atomic():
             # Invariant 2's "in the same transaction": the block is opened here rather than
             # relied upon from the caller, so a failure in either write rolls back both and a
             # source is never narrowed while its chunks stay wide. Nested inside a caller's
             # ``atomic()`` this is a savepoint, which composes the same way.
-            super().save(*args, **kwargs)
+            super().save(**kwargs)
             restamp_chunks(
                 source_type=self.visibility_source_type,
                 source_ids=[self.pk],
