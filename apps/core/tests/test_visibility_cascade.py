@@ -53,6 +53,16 @@ EMPLOYEE_ONLY = [EMPLOYEE_ROLE_NAME]
 
 EMBEDDING = [0.25] * settings.EMBEDDING_DIMENSION
 CONTENT_HASH = "c" * 64  # the length of the SHA-256 hex digest FR-08 stores
+OTHER_CONTENT_HASH = "d" * 64
+NOBODY = []  # a scope no role reads; used to put a bystander's chunks visibly out of step
+
+# The three one-shot iterables D-144's review measured: each can be read once, and a second
+# reader finds it empty.
+ONE_SHOT = {
+    "generator": lambda names: (name for name in names),
+    "iter()": iter,
+    "map()": lambda names: map(str, names),
+}
 
 
 def make_chunk(*, source_type, source_id, roles, index=0, text="A passage."):
@@ -117,6 +127,21 @@ def source(request, employee):
     if request.param == "document":
         return make_document(employee, roles=BOTH_ROLES)
     return make_meeting(roles=BOTH_ROLES)
+
+
+def make_like(source, uploader):
+    """Another source of the same kind as ``source``, visible to both roles, with two chunks."""
+    if source.visibility_source_type == DOCUMENT_SOURCE_TYPE:
+        return make_document(uploader, roles=BOTH_ROLES)
+    return make_meeting(roles=BOTH_ROLES)
+
+
+def put_out_of_step(source, roles):
+    """Stamp this source's chunks with ``roles`` through the chunk table, which no cascade
+    sees, so a cascade that reached this source would show by changing them back."""
+    ContentChunk.objects.filter(
+        source_type=source.visibility_source_type, source_id=source.pk
+    ).update(visible_to_roles=roles)
 
 
 def stamps_of(source):
@@ -563,26 +588,46 @@ def test_every_orm_write_path_that_reaches_the_column_keeps_the_condition(source
     assert stored == ADMINISTRATOR_ONLY  # the write happened; the condition is not vacuous
 
 
+COVERED_ROWS = (
+    "``save()``",
+    "``QuerySet.update()``",
+    "``bulk_update()``",
+    "``update_or_create()``",
+    "``bulk_create(update_conflicts=True, update_fields=[...])``",
+)
+UNCOVERED_ROWS = (
+    "``_base_manager``: ``update()``, upsert, ``bulk_update()``",
+    "deserialization's raw save (``loaddata``)",
+    "a ``RunPython`` data migration's historical model",
+    "a direct write to ``ContentChunk.visible_to_roles``",
+    "raw SQL, ``psql``",
+)
+
+
 def test_the_matrix_covers_every_path_the_module_docstring_claims(source):
-    """The docstring's table and this file must not drift apart.
+    """The docstring's table and this file must not drift apart, in either direction.
 
     D-47's table was wrong for thirteen days in the direction that suppresses tests. This
-    asserts that each path below is marked as cascading in the table in
-    ``apps/core/visibility.py``, read from that row's own column so that a row flipped back to
-    "no" fails, and that it appears in the matrix above. The upsert joined the list under
-    D-144; until then the table called it a known hole, and a test pinned that.
+    asserts two things about the table in ``apps/core/visibility.py``, each read from a row's
+    own "cascades" column:
+
+    - Each path in ``COVERED_ROWS`` is marked as cascading, so a row flipped back to "no"
+      fails, and it appears in the matrix above.
+    - Each route in ``UNCOVERED_ROWS`` is still listed and still marked "no". The table then
+      cannot again claim fewer gaps than there are, as it did when it said only raw SQL
+      remained.
+
+    Closing one of those routes means moving its row from one tuple to the other, with a case
+    in the matrix. The upsert moved under D-144; until then the table called it a known hole,
+    and a test pinned that.
     """
     import apps.core.visibility as module
 
     claimed = module.__doc__
-    for path in (
-        "``save()``",
-        "``QuerySet.update()``",
-        "``bulk_update()``",
-        "``update_or_create()``",
-        "``bulk_create(update_conflicts=True, update_fields=[...])``",
-    ):
+    for path in COVERED_ROWS:
         assert re.search(rf"^{re.escape(path)}\s{{2,}}\**yes", claimed, re.MULTILINE), path
+    for path in UNCOVERED_ROWS:
+        assert re.search(rf"^{re.escape(path)}\s{{2,}}no\b", claimed, re.MULTILINE), path
     assert set(WRITE_PATHS) >= {
         "save",
         "save(update_fields)",
@@ -739,3 +784,261 @@ def test_abulk_create_reaches_the_same_cascade(source):
     async_to_sync(upsert)()
 
     assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY
+
+
+def test_a_related_manager_upsert_cascades_too(employee):
+    """``user.uploaded_documents.bulk_create(...)`` reaches the same override. Django builds the
+    related manager from the default manager and gives it no ``bulk_create`` of its own, so the
+    module docstring's "through a related manager" is asserted here rather than assumed.
+    Documents only: ``Meeting`` has no foreign key of its own and no many-to-many field points
+    at it, so no related manager returns meetings."""
+    document = make_document(employee, roles=BOTH_ROLES)
+    document.visible_to_roles = ADMINISTRATOR_ONLY
+
+    employee.uploaded_documents.bulk_create(
+        [document],
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["pk"],
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(document) == ADMINISTRATOR_ONLY
+
+
+# --- What the fix's review found: many rows, iterators, an empty batch, a key stored differently
+#
+# D-144's security review and requirements audit both ran on the first version of the fix
+# (``cc3e812``), and each test in this section answers one of their findings:
+#
+# - The tests for iterators, the empty batch and the padded key fail against that version.
+# - The many-row tests pass against it. They exist because nothing failed when the reviewers
+#   broke it to match only the first object, or to stamp every row with the first row's
+#   scope.
+
+
+@pytest.mark.parametrize("batch_size", [None, 1], ids=["one statement", "batch_size=1"])
+def test_one_upsert_narrowing_two_sources_to_different_scopes_re_stamps_each(
+    source, employee, batch_size
+):
+    """Every row the upsert wrote gets its own stored scope, and no other row is touched.
+
+    Two sources of the fixture's kind are narrowed to DIFFERENT scopes in one call. A cascade
+    that matched only the first object, or stamped every row with the first row's scope,
+    passes every single-row test in this file; this is the test that fails it. ``batch_size=1``
+    makes each object its own INSERT, so the rows are written by separate statements and must
+    all still be found. The bystander's chunks are put out of step first, so a cascade that
+    reached past the rows written would change them.
+    """
+    second = make_like(source, employee)
+    bystander = make_like(source, employee)
+    put_out_of_step(bystander, NOBODY)
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+    second.visible_to_roles = EMPLOYEE_ONLY
+
+    type(source).objects.bulk_create(
+        [source, second],
+        batch_size=batch_size,
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["pk"],
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY
+    assert assert_every_chunk_carries_its_sources_scope(second) == EMPLOYEE_ONLY
+    assert stamps_of(bystander) == [NOBODY, NOBODY]
+
+
+@pytest.mark.parametrize("batch_size", [None, 1], ids=["one statement", "batch_size=1"])
+def test_one_upsert_with_two_content_hash_conflicts_re_stamps_both_stored_rows(
+    employee, batch_size
+):
+    """Two new instances, each conflicting on a different stored document's hash and narrowed
+    to a different scope: both STORED rows' chunks follow, each with its own scope, and neither
+    new instance's pk names a row. Documents only, as for the single conflict above."""
+    first = make_document(employee, roles=BOTH_ROLES, content_hash=CONTENT_HASH)
+    second = make_document(employee, roles=BOTH_ROLES, content_hash=OTHER_CONTENT_HASH)
+    bystander = make_document(employee, roles=BOTH_ROLES)
+    put_out_of_step(bystander, NOBODY)
+    incoming = [
+        Document(
+            title="The first, uploaded again",
+            file_type="pdf",
+            uploaded_by=employee,
+            content_hash=CONTENT_HASH,
+            visible_to_roles=ADMINISTRATOR_ONLY,
+        ),
+        Document(
+            title="The second, uploaded again",
+            file_type="pdf",
+            uploaded_by=employee,
+            content_hash=OTHER_CONTENT_HASH,
+            visible_to_roles=EMPLOYEE_ONLY,
+        ),
+    ]
+
+    Document.objects.bulk_create(
+        incoming,
+        batch_size=batch_size,
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["content_hash"],
+    )
+
+    assert not Document.objects.filter(pk__in=[obj.pk for obj in incoming]).exists()
+    assert assert_every_chunk_carries_its_sources_scope(first) == ADMINISTRATOR_ONLY
+    assert assert_every_chunk_carries_its_sources_scope(second) == EMPLOYEE_ONLY
+    assert stamps_of(bystander) == [NOBODY, NOBODY]
+
+
+def test_two_objects_naming_one_row_from_separate_statements_count_as_one_row(employee):
+    """The count check counts rows, not objects.
+
+    With ``batch_size=1`` each object is its own INSERT, so two objects carrying the same
+    ``content_hash`` both succeed and the second wins; one statement would refuse them. The
+    read-back finds one row for the two objects. That is the right count, not a short one, so
+    the upsert must not be refused, and the row's chunks carry the second object's scope.
+    """
+    stored = make_document(employee, roles=BOTH_ROLES, content_hash=CONTENT_HASH)
+    incoming = [
+        Document(
+            title=f"Uploaded again, {roles}",
+            file_type="pdf",
+            uploaded_by=employee,
+            content_hash=CONTENT_HASH,
+            visible_to_roles=roles,
+        )
+        for roles in (ADMINISTRATOR_ONLY, EMPLOYEE_ONLY)
+    ]
+
+    Document.objects.bulk_create(
+        incoming,
+        batch_size=1,
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["content_hash"],
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(stored) == EMPLOYEE_ONLY
+
+
+@pytest.mark.parametrize("one_shot", list(ONE_SHOT.values()), ids=list(ONE_SHOT))
+def test_an_upsert_given_unique_fields_as_an_iterator_still_re_stamps(source, one_shot):
+    """Django reads ``unique_fields`` and so does the override. An iterator read once reached
+    the override empty, and the re-stamp was silently skipped."""
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    type(source).objects.bulk_create(
+        [source],
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=one_shot(["pk"]),
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY
+
+
+@pytest.mark.parametrize("one_shot", list(ONE_SHOT.values()), ids=list(ONE_SHOT))
+def test_an_upsert_given_update_fields_as_an_iterator_naming_the_column_cascades(
+    source, one_shot
+):
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    type(source).objects.bulk_create(
+        [source],
+        update_conflicts=True,
+        update_fields=one_shot([VISIBILITY_FIELD]),
+        unique_fields=["pk"],
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY
+
+
+@pytest.mark.parametrize("one_shot", list(ONE_SHOT.values()), ids=list(ONE_SHOT))
+def test_an_upsert_given_update_fields_as_an_iterator_not_naming_the_column_succeeds(
+    source, one_shot
+):
+    """The guard read ``update_fields`` to look for the column, which emptied an iterator
+    before Django saw it, so Django refused every upsert given one, including one that never
+    wrote the column."""
+    source.title = "Renamed by an upsert"
+    source.visible_to_roles = ADMINISTRATOR_ONLY  # never written: not in update_fields
+
+    type(source).objects.bulk_create(
+        [source],
+        update_conflicts=True,
+        update_fields=one_shot(["title"]),
+        unique_fields=["pk"],
+    )
+
+    assert type(source).objects.get(pk=source.pk).title == "Renamed by an upsert"
+    assert assert_every_chunk_carries_its_sources_scope(source) == BOTH_ROLES
+
+
+@pytest.mark.parametrize("model", [Document, Meeting], ids=["document", "meeting"])
+def test_an_empty_upsert_without_unique_fields_returns_an_empty_list(model):
+    """Django returns an empty batch before it checks a single option, so stock Django answers
+    ``[]`` even without ``unique_fields``. The override must too, rather than read them."""
+    returned = model.objects.bulk_create(
+        [], update_conflicts=True, update_fields=[VISIBILITY_FIELD]
+    )
+
+    assert returned == []
+
+
+def test_an_upsert_whose_key_the_database_stores_differently_is_refused_and_rolled_back(
+    employee,
+):
+    """Fail closed: a row the read-back cannot find is a row whose chunks cannot be re-stamped.
+
+    Postgres stores a varchar value padded with spaces past its length without the padding, so
+    this upsert conflicts with the stored document and narrows it, while the read-back,
+    matching the value as sent, finds nothing. Unrefused, that leaves the stored row narrowed
+    and its chunks wide. The override counts the rows it read back against the rows it wrote
+    and, finding one missing, raises inside its ``atomic()``: the INSERT is undone, and the
+    source and its chunks are as they were. FR-08 always stores a 64-character hex digest, so
+    this guards a route nothing takes today.
+    """
+    stored = make_document(employee, roles=BOTH_ROLES, content_hash=CONTENT_HASH)
+    padded = Document(
+        title="The same bytes, a padded hash",
+        file_type="pdf",
+        uploaded_by=employee,
+        content_hash=CONTENT_HASH + "   ",
+        visible_to_roles=ADMINISTRATOR_ONLY,
+    )
+
+    with pytest.raises(visibility.UpsertCascadeError):
+        Document.objects.bulk_create(
+            [padded],
+            update_conflicts=True,
+            update_fields=[VISIBILITY_FIELD],
+            unique_fields=["content_hash"],
+        )
+
+    assert Document.objects.get(pk=stored.pk).visible_to_roles == BOTH_ROLES
+    assert stamps_of(stored) == [BOTH_ROLES, BOTH_ROLES]
+
+
+@pytest.mark.parametrize("one_shot", list(ONE_SHOT.values()), ids=list(ONE_SHOT))
+def test_a_save_given_update_fields_as_an_iterator_naming_the_column_cascades(source, one_shot):
+    """``save()`` had the same defect as the upsert's guard, from D-47 onwards: the mixin read
+    ``update_fields`` to look for the column, so an iterator reached Django empty, and Django
+    failed its own assertion."""
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    source.save(update_fields=one_shot([VISIBILITY_FIELD]))
+
+    assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY
+
+
+@pytest.mark.parametrize("one_shot", list(ONE_SHOT.values()), ids=list(ONE_SHOT))
+def test_a_save_given_update_fields_as_an_iterator_not_naming_the_column_succeeds(
+    source, one_shot
+):
+    source.title = "Renamed by a save"
+    source.visible_to_roles = ADMINISTRATOR_ONLY  # never written: not in update_fields
+
+    source.save(update_fields=one_shot(["title"]))
+
+    assert type(source).objects.get(pk=source.pk).title == "Renamed by a save"
+    assert assert_every_chunk_carries_its_sources_scope(source) == BOTH_ROLES
