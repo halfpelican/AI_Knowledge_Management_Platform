@@ -1593,7 +1593,7 @@ def scoped_document_or_404(request, pk):
     )
 
 
-def lock_document_or_404(document):
+def lock_document_or_404(request, document):
     """The document's row, locked until the caller's transaction ends; the lookup's 404 if gone.
 
     Call it inside ``transaction.atomic()``, after the scoped lookup and the permission check, and
@@ -1601,8 +1601,16 @@ def lock_document_or_404(document):
     deletion either committed before this, and the answer is the 404 an id naming no document
     gets, or waits until the reply has been decided. The row is read again here, so every check
     that follows reads it as it now stands, not as the scoped lookup found it.
+
+    It is read through ``scoped_documents``, the lookup's own scope (D-53), so a document narrowed
+    out of the caller's scope before the lock is that 404 too: it fails closed, as the lookup does.
     """
-    locked = Document.objects.select_for_update().filter(pk=document.pk).first()
+    locked = (
+        scoped_documents(role_name=permission_scope(request.user))
+        .select_for_update()
+        .filter(pk=document.pk)
+        .first()
+    )
     if locked is None:
         raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
     return locked
@@ -2071,15 +2079,21 @@ def scoped_meeting_or_404(request, pk):
     )
 
 
-def lock_meeting_or_404(meeting):
+def lock_meeting_or_404(request, meeting):
     """The meeting's row, locked until the caller's transaction ends; the lookup's 404 if gone.
 
-    ``lock_document_or_404``'s twin (D-145). ``delete_meeting`` locks the same row first, and so do
-    the other writers of a meeting's summary and action items (``request_summary``,
-    ``add_action_item`` and a run's ``_store``), so under this lock the meeting and its items stand
-    still until the reply has been decided.
+    ``lock_document_or_404``'s twin (D-145), read through ``scoped_meetings`` for the same reason
+    (D-53). ``delete_meeting`` locks the same row first, and so do the other writers of a
+    meeting's summary and action items (``request_summary``, ``add_action_item`` and a run's
+    ``_store``), so under this lock the meeting and its items stand still until the reply has been
+    decided.
     """
-    locked = Meeting.objects.select_for_update().filter(pk=meeting.pk).first()
+    locked = (
+        scoped_meetings(role_name=permission_scope(request.user))
+        .select_for_update()
+        .filter(pk=meeting.pk)
+        .first()
+    )
     if locked is None:
         raise Http404(MEETING_NOT_FOUND_MESSAGE)
     return locked
@@ -2214,14 +2228,14 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
         with transaction.atomic():
-            lock_meeting_or_404(meeting)
+            lock_meeting_or_404(request, meeting)
             try:
                 request_summary(meeting, requested_by=request.user)
             except TranscriptTooShort:
                 # FR-16 Validation: "rejected rather than submitted". Nothing was sent or stored.
                 return summary_response(request, self, meeting, too_short=True)
         with transaction.atomic():
-            lock_meeting_or_404(meeting)
+            lock_meeting_or_404(request, meeting)
             return summary_response(request, self, meeting)
 
 
@@ -2274,7 +2288,7 @@ class MeetingActionItemsView(APIView):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
         with transaction.atomic():
-            meeting = lock_meeting_or_404(meeting)
+            meeting = lock_meeting_or_404(request, meeting)
             serializer = ActionItemWriteSerializer(data=request.data, context={"meeting": meeting})
             serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
             try:
@@ -2312,7 +2326,7 @@ class MeetingActionItemView(APIView):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
         with transaction.atomic():
-            meeting = lock_meeting_or_404(meeting)
+            meeting = lock_meeting_or_404(request, meeting)
             item = action_item_or_404(meeting, item_id, lock=True)
             serializer = ActionItemWriteSerializer(
                 data=request.data, partial=True, context={"meeting": meeting}
@@ -2563,7 +2577,7 @@ class DocumentReprocessView(APIView):
         try:
             with transaction.atomic():
                 # D-145: everything below reads the row under its lock, as it now stands.
-                document = lock_document_or_404(document)
+                document = lock_document_or_404(request, document)
                 refused = self._refusal(document)
                 if refused is not None:
                     return refused

@@ -33,10 +33,12 @@ from apps.api import views
 from apps.api.ingestion_slot import ingestion_slot_key, release_ingestion_slot, take_ingestion_slot
 from apps.api.views import ALREADY_INDEXED_MESSAGE, NO_STORED_ORIGINAL_MESSAGE
 from apps.core.constants import (
+    ADMINISTRATOR_ROLE_NAME,
     DOCUMENT_EXTRACTION_FAILED,
     DOCUMENT_INDEXED,
     DOCUMENT_INDEXING_FAILED,
     DOCUMENT_INSUFFICIENT_CONTENT,
+    EMPLOYEE_ROLE_NAME,
     MAXIMUM_EMBED_ATTEMPTS,
     SOURCE_TYPES,
 )
@@ -489,3 +491,31 @@ def test_the_checks_read_the_row_under_its_lock_not_the_lookups_copy(session_cli
     assert response.json() == {"detail": ALREADY_INDEXED_MESSAGE}
     assert taken == []
     assert not ExtractedContent.objects.exists()
+
+
+def test_a_document_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed(
+    session_client, employee, monkeypatch
+):
+    """The lock reads the document through the caller's scope (D-53, D-145), so a document narrowed
+    to Administrators after the scoped lookup and before the lock is the 404 for an Employee, with
+    no slot asked for. Its mirror: the Administrator, whom it still admits, reaches the checks under
+    the lock, here the 409 for a document already indexed."""
+    document = failed_document_with_an_original(employee)
+    Document.objects.filter(pk=document.pk).update(status=DOCUMENT_INDEXED)
+    act_after_the_lookup(
+        monkeypatch,
+        lambda found: Document.objects.filter(pk=found.pk).update(visible_to_roles=[ADMINISTRATOR_ROLE_NAME]),
+    )
+    taken = count_slot_takes(monkeypatch)
+
+    response = reprocess(session_client.client, document.id)
+
+    assert taken == []
+    if session_client.role_name == EMPLOYEE_ROLE_NAME:
+        unknown = reprocess(session_client.client, uuid.uuid4())
+        assert response.status_code == unknown.status_code == 404, response.content
+        assert response.json() == unknown.json() == NOT_FOUND
+    else:
+        assert response.status_code == 409, response.content
+        assert response.json() == {"detail": ALREADY_INDEXED_MESSAGE}
+    assert Document.objects.filter(pk=document.pk).exists()
