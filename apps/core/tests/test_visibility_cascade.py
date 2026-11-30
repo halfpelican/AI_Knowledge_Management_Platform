@@ -31,7 +31,9 @@ from decimal import Decimal
 import pytest
 from asgiref.sync import async_to_sync
 from django.conf import settings
-from django.db import connection, models, transaction
+from django.db import OperationalError, connection, models, transaction
+from django.db.models import Value
+from django.db.models.expressions import RawSQL
 from django.test.utils import CaptureQueriesContext
 from django.utils.deprecation import RemovedInDjango60Warning
 
@@ -82,9 +84,11 @@ def make_chunk(*, source_type, source_id, roles, index=0, text="A passage."):
     )
 
 
-def make_document(uploader, *, roles, chunks=2, content_hash=None):
+def make_document(
+    uploader, *, roles, chunks=2, content_hash=None, title="Board remuneration review"
+):
     document = Document.objects.create(
-        title="Board remuneration review",
+        title=title,
         file_type="pdf",
         uploaded_by=uploader,
         visible_to_roles=roles,
@@ -982,12 +986,15 @@ def test_an_upsert_given_update_fields_as_an_iterator_not_naming_the_column_succ
 @pytest.mark.parametrize("model", [Document, Meeting], ids=["document", "meeting"])
 def test_an_empty_upsert_without_unique_fields_returns_an_empty_list(model):
     """Django returns an empty batch before it checks a single option, so stock Django answers
-    ``[]`` even without ``unique_fields``. The override must too, rather than read them."""
-    returned = model.objects.bulk_create(
-        [], update_conflicts=True, update_fields=[VISIBILITY_FIELD]
-    )
+    ``[]`` even without ``unique_fields``, and issues no SQL. The override must do the same,
+    rather than read the options or open a transaction for nothing."""
+    with CaptureQueriesContext(connection) as queries:
+        returned = model.objects.bulk_create(
+            [], update_conflicts=True, update_fields=[VISIBILITY_FIELD]
+        )
 
     assert returned == []
+    assert queries.captured_queries == []
 
 
 def test_an_upsert_whose_key_the_database_stores_differently_is_refused_and_rolled_back(
@@ -1227,6 +1234,26 @@ def test_one_row_named_by_7_and_by_its_text_counts_as_one(employee):
     assert assert_every_chunk_carries_its_sources_scope(stored) == EMPLOYEE_ONLY
 
 
+def replace_unique_constraints(model, definition):
+    """Replace the table's unique constraints with one, inside the test's transaction.
+
+    Postgres runs DDL transactionally, so the test's rollback restores the originals. Call it
+    before the test writes to the table: a deferred foreign-key check still pending on the
+    table makes Postgres refuse ``ALTER TABLE``.
+    """
+    table = connection.ops.quote_name(model._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT conname FROM pg_constraint WHERE conrelid = %s::regclass AND contype = 'u'",
+            [model._meta.db_table],
+        )
+        replaced = [name for (name,) in cursor.fetchall()]
+        for name in replaced:
+            cursor.execute(f"ALTER TABLE {table} DROP CONSTRAINT {connection.ops.quote_name(name)}")
+        cursor.execute(f"ALTER TABLE {table} ADD CONSTRAINT d144_replacement_unique {definition}")
+    assert replaced, "the table's own unique constraint was there to replace"
+
+
 def test_a_null_key_upsert_that_updated_another_row_is_refused(employee):
     """A NULL key's term must not find a row the upsert never wrote.
 
@@ -1238,20 +1265,7 @@ def test_a_null_key_upsert_that_updated_another_row_is_refused(employee):
     The hashless row was left narrowed with wide chunks. Matched by pk with the hash still
     NULL, the term finds nothing, and the upsert is refused and rolled back.
     """
-    table = connection.ops.quote_name(Document._meta.db_table)
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT conname FROM pg_constraint WHERE conrelid = %s::regclass AND contype = 'u'",
-            [Document._meta.db_table],
-        )
-        replaced = [name for (name,) in cursor.fetchall()]
-        for name in replaced:
-            cursor.execute(f"ALTER TABLE {table} DROP CONSTRAINT {connection.ops.quote_name(name)}")
-        cursor.execute(
-            f"ALTER TABLE {table} ADD CONSTRAINT d144_content_hash_nulls_not_distinct "
-            "UNIQUE NULLS NOT DISTINCT (content_hash)"
-        )
-    assert replaced, "content_hash's own unique constraint was there to replace"
+    replace_unique_constraints(Document, "UNIQUE NULLS NOT DISTINCT (content_hash)")
     hashless = make_document(employee, roles=BOTH_ROLES)
     hashed = make_document(employee, roles=BOTH_ROLES, content_hash=CONTENT_HASH)
     incoming = Document(
@@ -1324,3 +1338,193 @@ def test_a_row_another_connection_moves_into_the_filter_mid_update_is_left_alone
     assert Document.objects.get(pk=late.pk).department == "Finance"  # the other write committed
     assert assert_every_chunk_carries_its_sources_scope(identified) == ADMINISTRATOR_ONLY
     assert assert_every_chunk_carries_its_sources_scope(late) == BOTH_ROLES
+
+
+# --- D-144's fifth round: the whole key, expression keys, a locked read-back ----------------
+#
+# The final reviews found each of these by building a case the wording before them did not
+# name, which is why the module now states its guarantees as rules. Each test checks one rule,
+# and the case it builds is an example of that rule, not the whole of it.
+
+
+def test_a_null_key_upsert_under_a_composite_nulls_not_distinct_constraint_is_refused(employee):
+    """Rule: an object with a NULL in its key is matched on its whole key.
+
+    ``UNIQUE NULLS NOT DISTINCT (content_hash, title)`` replaces the table's own constraint
+    inside this test's transaction. The object has no hash, the target's title, and the pk of
+    another hashless row with a different title. Under that constraint it conflicts with the
+    target and narrows it. Matched on its pk and its NULL hash alone, the term found the other
+    row, the count passed, and the target was left narrowed with wide chunks. Matched on its
+    whole key, title included, the term finds nothing, and the upsert is refused and rolled
+    back.
+    """
+    replace_unique_constraints(Document, "UNIQUE NULLS NOT DISTINCT (content_hash, title)")
+    target = make_document(employee, roles=BOTH_ROLES, title="The target")
+    other = make_document(employee, roles=BOTH_ROLES, title="Another title")
+    incoming = Document(
+        title=target.title,
+        file_type="pdf",
+        uploaded_by=employee,
+        visible_to_roles=ADMINISTRATOR_ONLY,
+    )
+    incoming.pk = other.pk
+
+    with pytest.raises(visibility.UpsertCascadeError):
+        Document.objects.bulk_create(
+            [incoming],
+            update_conflicts=True,
+            update_fields=[VISIBILITY_FIELD],
+            unique_fields=["content_hash", "title"],
+        )
+
+    for row in (target, other):
+        assert Document.objects.get(pk=row.pk).visible_to_roles == BOTH_ROLES
+        assert stamps_of(row) == [BOTH_ROLES, BOTH_ROLES]
+
+
+def test_an_upsert_given_an_expression_as_a_key_is_refused_before_anything_is_written(employee):
+    """Rule: an object whose pk or any ``unique_fields`` value is an expression is refused before
+    the INSERT.
+
+    Here the key is a subquery over ``visible_to_roles``. At the INSERT it resolves to the first
+    document and narrows it. Evaluated again by the read-back, it finds the second, untouched
+    one, so the count passed and the first was left narrowed with wide chunks. Refused before
+    the INSERT, nothing is sent to the database at all.
+    """
+    first = make_document(employee, roles=BOTH_ROLES, content_hash=CONTENT_HASH)
+    second = make_document(employee, roles=BOTH_ROLES, content_hash=OTHER_CONTENT_HASH)
+    key = RawSQL(
+        f"(SELECT content_hash FROM {connection.ops.quote_name(Document._meta.db_table)} "
+        "WHERE visible_to_roles = %s::varchar[] AND content_hash IS NOT NULL "
+        "ORDER BY content_hash LIMIT 1)",
+        [BOTH_ROLES],
+    )
+    incoming = Document(
+        title="Its key computed by the database",
+        file_type="pdf",
+        uploaded_by=employee,
+        content_hash=key,
+        visible_to_roles=ADMINISTRATOR_ONLY,
+    )
+
+    with CaptureQueriesContext(connection) as queries, pytest.raises(visibility.UpsertCascadeError):
+        Document.objects.bulk_create(
+            [incoming],
+            update_conflicts=True,
+            update_fields=[VISIBILITY_FIELD],
+            unique_fields=["content_hash"],
+        )
+
+    assert queries.captured_queries == []
+    for row in (first, second):
+        assert Document.objects.get(pk=row.pk).visible_to_roles == BOTH_ROLES
+        assert stamps_of(row) == [BOTH_ROLES, BOTH_ROLES]
+
+
+def test_an_upsert_given_an_expression_as_a_pk_is_refused_before_anything_is_written(source):
+    """The same rule for the pk, which a NULL key's term matches on and which can be the key."""
+    by_expression = another_instance_of(source, visible_to_roles=ADMINISTRATOR_ONLY)
+    by_expression.pk = Value(source.pk, output_field=models.UUIDField())
+
+    with CaptureQueriesContext(connection) as queries, pytest.raises(visibility.UpsertCascadeError):
+        type(source).objects.bulk_create(
+            [by_expression],
+            update_conflicts=True,
+            update_fields=[VISIBILITY_FIELD],
+            unique_fields=["pk"],
+        )
+
+    assert queries.captured_queries == []
+    assert assert_every_chunk_carries_its_sources_scope(source) == BOTH_ROLES
+
+
+LOCK_TIMEOUT_MILLISECONDS = 500
+
+
+def on_another_connection(work):
+    """Run ``work`` on a thread, so on a database connection of its own, and wait for it.
+
+    The thread's connection is closed when it ends, a hang fails the test instead of blocking
+    the suite, and anything the thread raised is raised again here.
+    """
+    raised = []
+
+    def run():
+        try:
+            work()
+        except BaseException as error:  # noqa: BLE001 - re-raised in the test's own thread
+            raised.append(error)
+        finally:
+            connection.close()
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join(timeout=WORKER_TIMEOUT_SECONDS)
+    assert not worker.is_alive(), "the other connection did not finish"
+    if raised:
+        raise raised[0]
+
+
+@pytest.mark.django_db(transaction=True, serialized_rollback=True)
+def test_a_row_read_but_not_updated_stays_locked_until_its_chunks_are_re_stamped(
+    employee, monkeypatch
+):
+    """Rule: update()'s read-back is locked.
+
+    ``leaver`` is read, then leaves the filter on another connection before the UPDATE, so the
+    UPDATE neither changes nor locks it. Between the read-back and the re-stamp another
+    connection tries to narrow it. Unlocked, that write committed with its own cascade, and this
+    update's re-stamp then put the chunks back to the scope it had read: the source narrowed,
+    its chunks wide. Locked, the write cannot commit until this update has. It waits, and gives
+    up after ``LOCK_TIMEOUT_MILLISECONDS``, which is the evidence. Once this update has
+    committed, the same write goes through, and its own cascade follows.
+
+    Deterministic. Every step is sequenced by the hooks, nothing depends on timing, and the
+    lock timeout only bounds a wait that, with the lock, always happens. Marked like the race
+    test above, for the reasons given there.
+    """
+    kept = make_document(employee, roles=BOTH_ROLES)
+    leaver = make_document(employee, roles=BOTH_ROLES)
+    Document.objects.filter(pk__in=[kept.pk, leaver.pk]).update(department="Finance")
+    real_update = models.QuerySet.update
+    real_restamp = visibility.restamp_chunks
+    steps = []
+    attempts = []
+
+    def leave_the_filter():
+        Document.objects.filter(pk=leaver.pk).update(department="Human resources")
+
+    def try_to_narrow_the_leaver():
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT_MILLISECONDS}ms'")
+                Document.objects.filter(pk=leaver.pk).update(visible_to_roles=ADMINISTRATOR_ONLY)
+            attempts.append("committed")
+        except OperationalError:
+            attempts.append("waited for the lock")
+
+    def update_after_the_leaver_leaves(self, **kwargs):
+        if self.model is Document and VISIBILITY_FIELD in kwargs and "left" not in steps:
+            steps.append("left")
+            on_another_connection(leave_the_filter)
+        return real_update(self, **kwargs)
+
+    def restamp_after_an_attempt_to_narrow(**kwargs):
+        if "narrowing attempted" not in steps:
+            steps.append("narrowing attempted")
+            on_another_connection(try_to_narrow_the_leaver)
+        return real_restamp(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(models.QuerySet, "update", update_after_the_leaver_leaves)
+        patch.setattr(visibility, "restamp_chunks", restamp_after_an_attempt_to_narrow)
+        Document.objects.filter(department="Finance").update(visible_to_roles=EMPLOYEE_ONLY)
+
+    assert steps == ["left", "narrowing attempted"]
+    assert attempts == ["waited for the lock"]
+    assert assert_every_chunk_carries_its_sources_scope(kept) == EMPLOYEE_ONLY
+    assert assert_every_chunk_carries_its_sources_scope(leaver) == BOTH_ROLES
+    # The lock went with the commit: the same write now goes through, with its own cascade.
+    Document.objects.filter(pk=leaver.pk).update(visible_to_roles=ADMINISTRATOR_ONLY)
+    assert assert_every_chunk_carries_its_sources_scope(leaver) == ADMINISTRATOR_ONLY
