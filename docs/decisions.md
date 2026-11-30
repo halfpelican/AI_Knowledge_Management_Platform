@@ -2310,7 +2310,7 @@ ingestion's frequent status saves cheap.
 > paragraph pinning it as a known hole were true from 25 September 2026 until then. The upsert
 > now cascades: `VisibilityCascadeQuerySet.bulk_create` re-stamps, in the same transaction, the
 > chunks of every row it wrote. The pinning test failed against the fix, as it was written to,
-> and is replaced. Raw SQL and `psql` remain the only write paths that do not cascade.
+> and is replaced. D-144 lists the write paths that still do not cascade.
 
 ## D-48 · A reopened thread is re-scoped on read, and its statements are renumbered
 
@@ -25224,10 +25224,11 @@ whether the named windows meet the brief's first "done" line; and the action-ite
   and on `81b27ae`, are in the session group's notes folder, under `d143-evidence`.
 - **The action-item PATCH** ("Named and not fixed", item 3) is left as it is.
 
-## D-144 · An upsert that writes `visible_to_roles` re-stamps its chunks, which closes D-47's pinned hole
+## D-144 · An upsert that writes `visible_to_roles` re-stamps its chunks, which closes D-47's pinned hole, and the cascade's `save()` reads every spelling of `update_fields`
 
-**Status:** Settled by the user · **Date:** 2026-11-30 · **Concerns:** FR-11, CLAUDE.md invariants
-1 and 2, D-47, D-53, `apps/core/visibility.py` · **Supersedes:** D-47's coverage-table row for
+**Status:** Settled by the user; two implementation choices are for him to confirm (below) ·
+**Date:** 2026-11-30 · **Concerns:** FR-11, CLAUDE.md invariants 1 and 2, D-47, D-53,
+`apps/core/visibility.py` · **Supersedes:** D-47's coverage-table row for
 `bulk_create(update_conflicts=True, …)` and its paragraph pinning that row as a known hole. The
 rest of D-47 stands.
 
@@ -25245,137 +25246,217 @@ narrowed to Administrators. That is invariant 1 broken for answers. No applicati
 Document or Meeting, so the gap was never reached. D-47 pinned it with a test on 25 September 2026
 and left it for FR-15's bulk visibility editing, which was never built.
 
-**The decision.** `VisibilityCascadeQuerySet` gains a `bulk_create` override, so the upsert
-cascades like every other ORM write path. Raw SQL and `psql` are the only paths that do not.
-`manage.py reindex` and `restamp_chunks` remain their remedy, as D-47 says.
+**The decision.** `VisibilityCascadeQuerySet` gains a `bulk_create` override, so an upsert through
+`objects`, a related manager or `abulk_create` cascades like every other write through them. Two
+older holes in the same cascade, found while doing it, are closed with it:
+
+- `save(update_fields=<an iterator>)` crashed, because the mixin's guard consumed the iterator
+  before Django read it. It failed closed.
+- `save()` with its arguments given positionally widened a source's chunks beyond the source. The
+  guard read `update_fields` from the keywords alone, so `save(False, False, None, ["status"])` on
+  a stale instance pushed its wider in-memory scope onto the chunks while Django wrote only
+  `status`. It dated from D-47's override. Nothing in the repository saves positionally.
 
 **How it works.**
 
-- Every argument is forwarded unchanged, and Django's return value is returned.
-- It cascades only when `update_conflicts` is set and `update_fields` names the column. This
-  mirrors what the write wrote, as `save(update_fields=…)` does. A plain insert creates new rows,
-  and `ignore_conflicts` writes nothing over an existing row.
-- The INSERT and the re-stamp run inside one `atomic()`, so a failed re-stamp takes the upsert
-  with it.
-- **The rows are found by their `unique_fields` values, not by `obj.pk`.** Both sources have a
-  Python-side `uuid4` primary key, so every object has a pk before the INSERT. A conflict on
-  `Document.content_hash` updates a stored row whose pk is different, and Django leaves `obj.pk`
-  as it was. A cascade keyed on `obj.pk` would have re-stamped nothing in that case. An object
-  with a NULL key cannot have conflicted, since NULL never conflicts under a plain unique
-  constraint, so it is matched by its own pk. Matching `content_hash=None` would mean `IS NULL`,
-  which is every hashless row.
-- The stored scope is read back and grouped by scope, as `update()` does. `restamp_chunks` then
-  runs once per scope.
+- **`bulk_create`.**
+  - `update_fields` and `unique_fields` are read once into lists and forwarded as lists, because
+    both Django and the override iterate them. Every other argument is forwarded as given, and
+    Django's return value is returned.
+  - It cascades only when `update_conflicts` is set and `update_fields` names the column, as
+    `save(update_fields=…)` mirrors what the save wrote.
+  - The INSERT, the read-back and the re-stamp run inside one `atomic()`. An empty batch returns
+    before anything is read, as Django's own does.
+  - **The rows are found by their `unique_fields` values, not by `obj.pk`.** Both sources have a
+    Python-side `uuid4` primary key, so every object has a pk before the INSERT. A conflict on
+    `Document.content_hash` updates a stored row whose pk is different, and Django leaves
+    `obj.pk` as it was. An object with a NULL key cannot have conflicted, so it is matched by its
+    own pk.
+  - Each row is counted once. With `batch_size`, two objects can name one row from separate
+    statements.
+  - **If fewer rows come back than were written, the upsert is refused.** `UpsertCascadeError`
+    is raised inside the `atomic()`, so the INSERT rolls back. That covers a value the database
+    stores differently from how it was sent: varchar drops spaces padded past its length, so a
+    padded `content_hash` conflicts with the stored row but no longer finds it. It also turns any
+    future mismatch into a loud rollback instead of a silent hole.
+  - The stored scope is read back and the chunks are re-stamped by one helper,
+    `_restamp_stored_scopes`, which `update()` now shares.
+- **`save()`.**
+  - Positional arguments are read as the keywords they stand for, in Django's own order, with
+    Django's deprecation warning and Django's two errors (too many arguments, a name given twice).
+    Only keywords are passed on.
+  - `update_fields` is then read once into a list and written back into the keywords.
 
-**Measured on Django 5.2.17 and Postgres 16, not assumed.** These facts come from a scratch test
-that was run once and deleted.
+**Measured on Django 5.2.17 and Postgres 16, not assumed.** The facts come from scratch tests
+that were run and deleted.
 
 - A new `Document()` or `Meeting()` has a pk before any insert.
-- Upserting a new instance with the same `content_hash` and a different pk left one row, under
-  the stored pk, with the new roles. No row exists under the new instance's pk.
-- `obj.pk` is unchanged afterwards. For these models the INSERT has no RETURNING clause, and
-  Django skips the pk for objects that already had one.
-- On Postgres, Django refuses `update_conflicts` without `unique_fields` before any SQL runs
-  ("Unique fields that can trigger the upsert must be provided."), so the override never has to
-  find rows without them.
-- `abulk_create` is `sync_to_async(self.bulk_create)`, and it reaches the override. A test
-  covers it.
-- `Meeting` has no unique field besides its pk, so the `content_hash` test is Document-only.
+- Upserting a new instance with the same `content_hash` and a different pk left one row, under the
+  stored pk, with the new roles. `obj.pk` is unchanged afterwards. For these models the INSERT has
+  no RETURNING clause, and Django skips the pk for objects that already had one.
+- On Postgres, Django refuses `update_conflicts` without `unique_fields` before any SQL runs.
+- In one statement, Postgres refuses two objects naming one row ("ON CONFLICT DO UPDATE command
+  cannot affect row a second time"). With `batch_size=1` both succeed, leave one row, and the
+  second object's scope wins.
+- A NULL-key term and a value term cannot land on one row. Every attempt raised `IntegrityError`
+  on the primary key.
+- `abulk_create` is `sync_to_async(self.bulk_create)`, and it reaches the override.
+  `asave()` converts its own positional arguments and calls `save()` with keywords only.
+- `Model.save(self, *args, force_insert, force_update, using, update_fields)` is Django's order
+  (`base.py:830`, `_parse_save_params` at `base.py:790-824`). An AST scan of Django's source found
+  five `.save(...)` calls with positional arguments, and none is a model's `save()`.
+- `Meeting` has no unique field besides its pk, and no foreign key points at it, so the
+  `content_hash` and related-manager tests are Document-only.
 
-**The pinned test's notification.** The unmodified test file was run against the fix first.
-Exactly the two pinned tests failed, document and meeting, at `assert stamps_of(source) ==
-[BOTH_ROLES, BOTH_ROLES]`, and the other 42 passed. That failure is the notification D-47 wrote
-the test to give. The test is then replaced by:
+**The reviews.** The first commit, `cc3e812`, went to the security review and the requirements
+audit in parallel.
 
-- a `bulk_create(update_conflicts=True)` entry in the write-path matrix, for both sources;
-- `test_the_matrix_covers_every_path_the_module_docstring_claims`, which now checks that each
-  claimed row's own "cascades" column reads "yes";
-- five new tests:
-  - the `content_hash` conflict;
-  - a hashless object matched by its own pk;
-  - a failed cascade rolls the upsert back;
-  - an upsert not writing the column leaves the chunks alone, with no SQL sent to
-    `content_chunks`;
-  - `abulk_create`.
+- **Security review: FAIL.** An iterator `unique_fields` was consumed by Django, so the read-back
+  matched nothing, and the source narrowed while its chunks stayed wide. Measured on both models
+  with a generator, `iter()` and `map()`. Also: an iterator `update_fields` made every upsert
+  through `objects` raise; rows were matched on Python-side values (the padded hash); and the new
+  "only raw SQL remains" sentences were false.
+- **Requirements audit: INCOMPLETE.** The same iterator hole; an empty batch without
+  `unique_fields` raised `TypeError` where Django returns `[]`; no test upserted more than one
+  row (its breaks BX1, first object only, and BX2, every row given the first row's scope, passed
+  all 52 tests); and the same false sentences. It also found `save(update_fields=<iterator>)`
+  crashing, outside the commit.
+- **Closed in `9e71afe`**: every finding above, with 41 new cases. **Found while doing it and
+  closed in `26b1f20`**: the positional `save()` widening, with 8 new cases.
+- The re-reviews of the whole branch are recorded below.
 
-**Deliberate breaks.** The table below was built by script from each run's JUnit XML. The run
-used `apps/core/tests/test_visibility_cascade.py` with `--create-db`, restoring
-`apps/core/visibility.py` byte for byte after every break; its SHA-256 matched afterwards. The
-coordinating session rebuilt the per-break counts from the same XML with its own script, and they
-agree.
+**For Benjamin to confirm.** Two choices the session made:
 
-| break | description | pytest exit | restored |
+1. **The mixin emits Django's deprecation warning itself**, since Django no longer sees the
+   positional arguments. It imports `RemovedInDjango60Warning` at module level, so under Django
+   6.0 the app fails to load until the positional block is removed. That is deliberate:
+   otherwise the mixin would keep accepting positional arguments after Django stopped. A
+   call-time lookup would fail more softly.
+2. **The duplicate-argument check mirrors Django's.** A keyword left at its default value
+   (compared by identity) is not counted as given, so the mixin accepts exactly the calls Django
+   accepts, with Django's messages.
+
+`UpsertCascadeError` subclasses `RuntimeError`, not a database error, on purpose. The project
+turns `IntegrityError` into a 409 duplicate or a name clash, and a startup check reads
+`DatabaseError` as the database being unavailable.
+
+**Deliberate breaks.** The tables below were built by script from the final run's JUnit XML.
+
+- The run used `apps/core/tests/test_visibility_cascade.py` with `--create-db`.
+- `apps/core/visibility.py` was restored byte for byte after each of the 23 runs. Its SHA-256
+  matched afterwards, `875438ce…`, the file committed as `26b1f20`.
+- R0 is informational: the round-2 file, `9e71afe`, against the round-3 tests.
+- The coordinating session rebuilt the per-run counts from the same XML with its own script, and
+  they agree.
+- Every D-144 test case (61 of the file's 101) fails under at least one break, and every break
+  fails at least one test.
+
+| run | description | pytest exit | restored |
 |---|---|---|---|
 | B0 | baseline: no break | 0 | True |
-| B1 | bulk_create delegates straight to super (no cascade at all) | 1 | True |
+| R0 | informational: visibility.py as committed in 9e71afe (round 2) | 1 | True |
+| B1 | bulk_create hands straight to super() (no cascade at all) | 1 | True |
 | B2 | rows identified by obj.pk only | 1 | True |
 | B3 | no atomic() around the INSERT and the re-stamp | 1 | True |
 | B4 | update_fields guard removed: every upsert cascades | 1 | True |
-| B5 | extra: an object with a NULL key matched by its values (IS NULL), not by its pk | 1 | True |
-| B6 | extra: the docstring table's upsert row reverted to the known hole | 1 | True |
-| B7 | extra: "pk" in unique_fields not translated to the pk's name | 1 | True |
+| B5 | an object with a NULL key matched by its values (IS NULL), not by its pk | 1 | True |
+| B6 | docstring: the table's upsert row put back to the known hole | 1 | True |
+| B7 | "pk" in unique_fields not translated to the pk's name | 1 | True |
+| B8 | no list conversion of unique_fields | 1 | True |
+| B9 | no list conversion of update_fields in bulk_create | 1 | True |
+| B10 | no early return for an empty batch | 1 | True |
+| B11 | no count check | 1 | True |
+| B12 | save() without list conversion of update_fields | 1 | True |
+| B13 | count checked against len(created), not distinct rows | 1 | True |
+| B14 | docstring: the _base_manager row removed from the table | 1 | True |
+| B15 | save(): positional arguments ignored and passed on as they came (the old reading) | 1 | True |
+| B16 | save(): no check for too many positional arguments | 1 | True |
+| B17 | save(): no check for a name given positionally and by keyword | 1 | True |
+| B18 | save(): no deprecation warning for positional arguments | 1 | True |
+| B19 | save(): positional arguments read in the wrong order (using and update_fields swapped) | 1 | True |
+| BX1 | the auditor's BX1: only the first object is matched and re-stamped | 1 | True |
+| BX2 | the auditor's BX2: every written row stamped with the first stored row's scope | 1 | True |
 
-| new or changed test | B0 | B1 | B2 | B3 | B4 | B5 | B6 | B7 |
-|---|---|---|---|---|---|---|---|---|
-| `test_every_orm_write_path_that_reaches_the_column_keeps_the_condition[document-bulk_create(update_conflicts=True)]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
-| `test_every_orm_write_path_that_reaches_the_column_keeps_the_condition[meeting-bulk_create(update_conflicts=True)]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
-| `test_the_matrix_covers_every_path_the_module_docstring_claims[document]` | pass | pass | pass | pass | pass | pass | FAIL | pass |
-| `test_the_matrix_covers_every_path_the_module_docstring_claims[meeting]` | pass | pass | pass | pass | pass | pass | FAIL | pass |
-| `test_an_upsert_conflicting_on_content_hash_re_stamps_the_stored_rows_chunks` | pass | FAIL | FAIL | pass | pass | pass | pass | pass |
-| `test_a_hashless_object_in_a_content_hash_upsert_is_matched_by_its_own_pk` | pass | pass | pass | pass | pass | FAIL | pass | pass |
-| `test_a_failed_cascade_rolls_the_upsert_back[document]` | pass | FAIL | pass | FAIL | pass | pass | pass | FAIL |
-| `test_a_failed_cascade_rolls_the_upsert_back[meeting]` | pass | FAIL | pass | FAIL | pass | pass | pass | FAIL |
-| `test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks[document]` | pass | pass | pass | pass | FAIL | pass | pass | pass |
-| `test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks[meeting]` | pass | pass | pass | pass | FAIL | pass | pass | pass |
-| `test_abulk_create_reaches_the_same_cascade[document]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
-| `test_abulk_create_reaches_the_same_cascade[meeting]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
+Each test's failing cases out of its cases, per run:
 
-Other tests in the file that a break also fails:
-- B1: none
-- B2: none
-- B3: none
-- B4: none
-- B5: none
-- B6: none
-- B7: none
+| test (round) | B0 | R0 | B1 | B2 | B3 | B4 | B5 | B6 | B7 | B8 | B9 | B10 | B11 | B12 | B13 | B14 | B15 | B16 | B17 | B18 | B19 | BX1 | BX2 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `matrix[*-bulk_create(update_conflicts=True)]` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_the_matrix_covers_every_path_the_module_docstring_claims` (1) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_an_upsert_conflicting_on_content_hash_re_stamps_the_stored_rows_chunks` (1) | pass 1 | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_hashless_object_in_a_content_hash_upsert_is_matched_by_its_own_pk` (1) | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_failed_cascade_rolls_the_upsert_back` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks` (1) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_abulk_create_reaches_the_same_cascade` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_a_related_manager_upsert_cascades_too` (2) | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_one_upsert_narrowing_two_sources_to_different_scopes_re_stamps_each` (2) | pass 4 | pass 4 | FAIL 4/4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | FAIL 4/4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | FAIL 4/4 | FAIL 4/4 |
+| `test_one_upsert_with_two_content_hash_conflicts_re_stamps_both_stored_rows` (2) | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 |
+| `test_two_objects_naming_one_row_from_separate_statements_count_as_one_row` (2) | pass 1 | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_an_upsert_given_unique_fields_as_an_iterator_still_re_stamps` (2) | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_an_upsert_given_update_fields_as_an_iterator_naming_the_column_cascades` (2) | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_an_upsert_given_update_fields_as_an_iterator_not_naming_the_column_succeeds` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_an_empty_upsert_without_unique_fields_returns_an_empty_list` (2) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_an_upsert_whose_key_the_database_stores_differently_is_refused_and_rolled_back` (2) | pass 1 | pass 1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_save_given_update_fields_as_an_iterator_naming_the_column_cascades` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_a_save_given_update_fields_as_an_iterator_not_naming_the_column_succeeds` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_a_positional_update_fields_not_naming_the_column_leaves_the_chunks_at_the_stored_scope` (3) | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 |
+| `test_a_positional_update_fields_naming_the_column_cascades` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 |
+| `test_a_save_argument_given_positionally_and_by_keyword_raises_and_writes_nothing` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 |
+| `test_too_many_positional_save_arguments_raise_and_write_nothing` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 |
 
-Failures per run (whole file, 52 tests): B0 0, B1 7, B2 1, B3 2, B4 2, B5 1, B6 2, B7 6
+No break fails any test outside D-144's cases. Failures per run (whole file, 101 tests, 61 of them D-144's): B0 0, R0 2, B1 28, B2 4, B3 3, B4 2, B5 1, B6 2, B7 23, B8 6, B9 12, B10 2, B11 1, B12 12, B13 1, B14 2, B15 2, B16 2, B17 2, B18 8, B19 4, BX1 6, BX2 6
 
-**Test counts.** The cascade file now has 52 tests, up from 44: the 2 pinned tests went and 10
-new cases came. The whole suite was run in four parts, each with `--create-db`: 6,130 passed,
-which is the full collected count. `makemigrations --check --dry-run` reports no changes: the
-change is a queryset method.
+**Test counts.** The cascade file has 101 tests, up from 44: the 2 pinned tests went and 59 new
+cases came. The whole suite was run in parts, each with `--create-db`: 6,179 passed, the full
+collected count. `makemigrations --check --dry-run` reports no changes.
 
-**What it does not cover.**
+**What the cascade still does not reach.** The module docstring's table lists these as "no",
+and closing the first three is Benjamin's decision:
 
-- **Raw SQL and `psql`**, as before.
-- **A future `UniqueConstraint(nulls_distinct=False)` used as the conflict target** would let a
-  NULL key conflict, and the pk match would then miss the row it updated. Neither source declares
-  one; the code comment says so.
-- **Reading the scope back** is untested on an expression value. After an upsert the stored scope
-  equals the object's own list (`EXCLUDED`) unless that list is an SQL expression, and no test
-  upserts one. What reading back does here is find the row's real pk.
-- **The `update_fields` guard only saves work.** Since the scope is read back from the database,
-  removing it would write no wrong stamp, only extra statements. Its test catches that by
-  capturing the SQL sent.
-- **One database only.** `atomic()` without `using` and `_default_manager`, as `update()` already
+- **`_base_manager`**, a plain `Manager`: its `update()`, `bulk_create(update_conflicts=True)` and
+  `bulk_update()` write the column without re-stamping. `Meta.base_manager_name = "objects"`
+  would close it, with an additive `AlterModelOptions` migration.
+- **Deserialization (`loaddata`)**, which calls `save_base(raw=True)` and skips the mixin's
+  `save()`.
+- **Historical models in a `RunPython` data migration**, which have neither the override nor the
+  manager. No migration writes the column today.
+- **A direct write to `ContentChunk.visible_to_roles`**, which is how the fail-closed tests build
+  a disagreement.
+- **Raw SQL and `psql`.**
+
+These routes are pinned only as rows in that table, which the docstring-claims test checks; no
+behavioural test pins them. Their measurements are the reviewers' probes. Nothing in the
+repository uses any of them on a source.
+
+**Other limits.**
+
+- A future `UniqueConstraint(nulls_distinct=False)` used as the conflict target would let a NULL
+  key conflict. The pk match would then miss the row, and the count check would refuse the
+  upsert: loud, not silent.
+- Reading the scope back is untested on an expression value. After an upsert the stored scope
+  equals the object's own list unless that list is an SQL expression.
+- One database only: `atomic()` without `using`, and `_default_manager`, as `update()` already
   assumes.
-- **The explicit signature** copies Django 5.2.17's, so a keyword a later Django adds would raise
-  `TypeError` until the override is updated. That is a loud failure, not a silent one.
+- The explicit `bulk_create` signature copies Django 5.2.17's, so a keyword a later Django adds
+  would raise `TypeError` until the override is updated.
+- `asave()` with positional arguments is not tested, because Django converts them before calling
+  `save()`.
 
 **Records left as written.** These are dated records of the hole as it then stood, and they stay
 true of their dates:
 
 - D-47's table and paragraph, which now carry a dated note pointing here;
 - D-49's list of what the Stage 4 security review deferred;
-- D-53's two mentions, and D-61's verbatim Stage 4 audit;
+- D-53's mentions, and D-61's and D-90's verbatim verdicts, which are never edited;
 - D-73, FR-15's deletion ("stays pinned, not closed");
 - `docs/stage-4-open-items.md:130`.
 
-The live claims changed in the same commit as the code: the `visibility.py` docstring, the
-`scoped_documents` docstring, `apps/api/answers.py`, and the docstrings of
-`test_source_rows_fail_closed.py` and `test_fr12_traceability_survives_reprocess.py`.
+The live claims were changed with the code: the `visibility.py` docstrings, the `scoped_documents`
+docstring, `apps/api/answers.py`, and the docstrings of `test_source_rows_fail_closed.py` and
+`test_fr12_traceability_survives_reprocess.py`.
 
 **The number and the branch.** On 30 November 2026, before the first commit, no branch on GitHub
 or locally, no worktree and no open pull request mentioned D-144. The highest number anywhere was
-D-143, on `main` at `3b25cc7` (PR #130). The fix is `fix/FR-11-upsert-restamps-chunks`.
+D-143, on `main` at `3b25cc7` (PR #130). The branch is `fix/FR-11-upsert-restamps-chunks`: the fix
+`cc3e812`, this record `8d65001`, the review fixes `9e71afe` and the positional `save()` fix
+`26b1f20`.
