@@ -307,6 +307,23 @@ constants module.
    > is indistinguishable from an intention. Nine of the other ten were audited as
    > claims at the same time; `docs/stage-4-clause-audit.md` records what that
    > found.
+
+   > **Qualified 30 November 2026 (D-144).** The guarantee covers writes made through
+   > the model:
+   >
+   > - `save()`, however its arguments are given;
+   > - `update()`, `bulk_update()`, an upsert through `bulk_create(update_conflicts=True)`
+   >   and `abulk_create`, through `objects` or a related manager;
+   > - `update_or_create()`.
+   >
+   > The upsert was a known hole, pinned by a test, from 25 September until D-144
+   > closed it. Five routes still write a source's `visible_to_roles` without
+   > re-stamping its chunks: `_base_manager`, a queryset built by hand, `loaddata`'s
+   > raw save, a direct `save_base()` call, and a historical model in a `RunPython`
+   > data migration. A direct write to a chunk's stamp, and raw SQL, are outside the
+   > cascade by design. Nothing in the repository uses any of these on a source.
+   > `apps/core/visibility.py` and D-144 name each one, and on 30 November 2026
+   > Benjamin chose to leave them named rather than closed.
 3. **Meetings are scoped by role, never by attendance.** `Meetings.visible_to_roles`
    mirrors `Documents` exactly. Knowledge has to outlive the people who were in the
    room, and a second scoping mechanism would mean two code paths through the single

@@ -25246,7 +25246,7 @@ whether the named windows meet the brief's first "done" line; and the action-ite
 
 ## D-144 · An upsert that writes `visible_to_roles` re-stamps its chunks, which closes D-47's pinned hole, and three older holes in the same cascade are closed with it
 
-**Status:** Settled by the user; two implementation choices are for him to confirm (below) ·
+**Status:** Settled by the user, with his answers of 30 November 2026 (end of entry) ·
 **Date:** 2026-11-30 · **Concerns:** FR-11, CLAUDE.md invariants 1 and 2, D-47, D-53,
 `apps/core/visibility.py` · **Supersedes:** D-47's coverage-table row for
 `bulk_create(update_conflicts=True, …)` and its paragraph pinning that row as a known hole. The
@@ -25403,7 +25403,7 @@ were run and deleted.
 - The checks of the final code, `fe81db6`, are recorded under "Final checks" at the end of this
   entry.
 
-**For Benjamin to confirm.** Two choices the session made:
+**For Benjamin to confirm.** Two choices the session made, both confirmed (end of entry):
 
 1. **The mixin emits Django's deprecation warning itself**, since Django no longer sees the
    positional arguments. It imports `RemovedInDjango60Warning` at module level, so under Django
@@ -25513,7 +25513,8 @@ collected count. `apps/core` passed in one run with both transactional tests ins
 `makemigrations --check --dry-run` reports no changes.
 
 **What the cascade still does not reach.** The module docstring's table lists seven routes as
-"no". Closing any of the first five is Benjamin's decision:
+"no". Closing any of the first five was Benjamin's decision, and he chose to leave them
+named (end of entry):
 
 - **`_base_manager`**, a plain `Manager`: its `update()`, `bulk_create(update_conflicts=True)` and
   `bulk_update()` write the column without re-stamping. `Meta.base_manager_name = "objects"` would
@@ -25565,7 +25566,7 @@ repository uses any of them on a source.
 - `asave()` with positional arguments is not tested, because Django converts them before calling
   `save()`.
 - CLAUDE.md section 6, invariant 2 still reads as an unqualified guarantee. The audit noted it.
-  Whether it gains a dated qualification naming these routes is Benjamin's call.
+  Benjamin approved a dated qualification naming these routes (end of entry).
 
 **Records left as written.** These are dated records of the hole as it then stood, and they stay
 true of their dates:
@@ -25605,6 +25606,21 @@ D-143, on `main` at `3b25cc7` (PR #130). The branch is `fix/FR-11-upsert-restamp
   Its two notes on this entry, rule 3's NULLS NOT DISTINCT sentence and R0's reasons, are
   corrected above.
 - **CI:** run 46384440680 on `73f3dc1` passed both jobs: the Django suite on Postgres, and the front end's lint, build and `npm test`. CI on the final head runs with the pull request.
+
+**Benjamin's answers of 30 November 2026.** After the final checks he was asked four questions,
+each with a recommended choice, and chose the recommended one each time:
+
+1. **The module-level `RemovedInDjango60Warning` import: "Keep it".** Under Django 6.0 the app
+   fails to load until the positional `save()` block is removed, so that block cannot outlive
+   Django's own support. Django stays pinned at 5.2.17.
+2. **The duplicate-argument check: "Match Django".** The mixin accepts exactly the calls Django
+   accepts, with Django's messages.
+3. **The five routes that bypass the cascade: "Leave them named".** `_base_manager`, a queryset
+   built by hand, `loaddata`, a direct `save_base()` and a `RunPython` data migration stay as they
+   are, named in `apps/core/visibility.py` and in this entry. No migration is added.
+4. **CLAUDE.md invariant 2: "Add a dated note".** The note names those routes and points here.
+   It is on its own branch, `docs/FR-11-invariant-2-dated-note`, stacked on this one because it
+   cites D-144.
 
 ## D-145 · Four write routes lock their document or meeting after the permission check and decide the rest under it, so a source deleted after the scoped lookup is that lookup's 404 in most of the windows D-143 left, and the action-item PATCH no longer re-creates a deleted item
 
