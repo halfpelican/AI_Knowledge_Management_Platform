@@ -2305,6 +2305,13 @@ ingestion's frequent status saves cheap.
 - CLAUDE.md invariant 2 now carries a **dated** correction rather than a silent edit. The
   claim stands; the note records that it was untrue for thirteen days and how it was found.
 
+> **Closed on 30 November 2026 (D-144).** The table's
+> `bulk_create(update_conflicts=True, update_fields=["visible_to_roles"])` row, "no", and the
+> paragraph pinning it as a known hole were true from 25 September 2026 until then. The upsert
+> now cascades: `VisibilityCascadeQuerySet.bulk_create` re-stamps, in the same transaction, the
+> chunks of every row it wrote. The pinning test failed against the fix, as it was written to,
+> and is replaced. Raw SQL and `psql` remain the only write paths that do not cascade.
+
 ## D-48 · A reopened thread is re-scoped on read, and its statements are renumbered
 
 **Status:** Settled by the user · **Date:** 2026-09-25 · **Stage:** 4 item 11b ·
@@ -25216,3 +25223,159 @@ whether the named windows meet the brief's first "done" line; and the action-ite
   from the probe of `main` at `5553331`, not from tests. The probe, and what it recorded on `main`
   and on `81b27ae`, are in the session group's notes folder, under `d143-evidence`.
 - **The action-item PATCH** ("Named and not fixed", item 3) is left as it is.
+
+## D-144 · An upsert that writes `visible_to_roles` re-stamps its chunks, which closes D-47's pinned hole
+
+**Status:** Settled by the user · **Date:** 2026-11-30 · **Concerns:** FR-11, CLAUDE.md invariants
+1 and 2, D-47, D-53, `apps/core/visibility.py` · **Supersedes:** D-47's coverage-table row for
+`bulk_create(update_conflicts=True, …)` and its paragraph pinning that row as a known hole. The
+rest of D-47 stands.
+
+**What prompted it.** On 30 November 2026 Benjamin asked for confirmation that "A bulk upsert of a
+Document or Meeting does not re-stamp its chunks' visibility". It was confirmed by running
+`test_bulk_create_upsert_is_a_known_hole_and_does_not_cascade`, which passed for both sources on
+Django 5.2.17. His answer was "Fix it".
+
+**The gap.** `bulk_create(update_conflicts=True, update_fields=[…"visible_to_roles"…])` is an
+`INSERT … ON CONFLICT DO UPDATE`. It reaches neither `VisibilityCascadeMixin.save()` nor
+`VisibilityCascadeQuerySet.update()`, so it narrowed the source row and left its chunks carrying
+the old, wider scope. The source-row routes fail closed on that disagreement (D-53). `POST
+/api/ask` filters on the chunk stamp, so an Employee could still have been answered from a source
+narrowed to Administrators. That is invariant 1 broken for answers. No application code upserts a
+Document or Meeting, so the gap was never reached. D-47 pinned it with a test on 25 September 2026
+and left it for FR-15's bulk visibility editing, which was never built.
+
+**The decision.** `VisibilityCascadeQuerySet` gains a `bulk_create` override, so the upsert
+cascades like every other ORM write path. Raw SQL and `psql` are the only paths that do not.
+`manage.py reindex` and `restamp_chunks` remain their remedy, as D-47 says.
+
+**How it works.**
+
+- Every argument is forwarded unchanged, and Django's return value is returned.
+- It cascades only when `update_conflicts` is set and `update_fields` names the column. This
+  mirrors what the write wrote, as `save(update_fields=…)` does. A plain insert creates new rows,
+  and `ignore_conflicts` writes nothing over an existing row.
+- The INSERT and the re-stamp run inside one `atomic()`, so a failed re-stamp takes the upsert
+  with it.
+- **The rows are found by their `unique_fields` values, not by `obj.pk`.** Both sources have a
+  Python-side `uuid4` primary key, so every object has a pk before the INSERT. A conflict on
+  `Document.content_hash` updates a stored row whose pk is different, and Django leaves `obj.pk`
+  as it was. A cascade keyed on `obj.pk` would have re-stamped nothing in that case. An object
+  with a NULL key cannot have conflicted, since NULL never conflicts under a plain unique
+  constraint, so it is matched by its own pk. Matching `content_hash=None` would mean `IS NULL`,
+  which is every hashless row.
+- The stored scope is read back and grouped by scope, as `update()` does. `restamp_chunks` then
+  runs once per scope.
+
+**Measured on Django 5.2.17 and Postgres 16, not assumed.** These facts come from a scratch test
+that was run once and deleted.
+
+- A new `Document()` or `Meeting()` has a pk before any insert.
+- Upserting a new instance with the same `content_hash` and a different pk left one row, under
+  the stored pk, with the new roles. No row exists under the new instance's pk.
+- `obj.pk` is unchanged afterwards. For these models the INSERT has no RETURNING clause, and
+  Django skips the pk for objects that already had one.
+- On Postgres, Django refuses `update_conflicts` without `unique_fields` before any SQL runs
+  ("Unique fields that can trigger the upsert must be provided."), so the override never has to
+  find rows without them.
+- `abulk_create` is `sync_to_async(self.bulk_create)`, and it reaches the override. A test
+  covers it.
+- `Meeting` has no unique field besides its pk, so the `content_hash` test is Document-only.
+
+**The pinned test's notification.** The unmodified test file was run against the fix first.
+Exactly the two pinned tests failed, document and meeting, at `assert stamps_of(source) ==
+[BOTH_ROLES, BOTH_ROLES]`, and the other 42 passed. That failure is the notification D-47 wrote
+the test to give. The test is then replaced by:
+
+- a `bulk_create(update_conflicts=True)` entry in the write-path matrix, for both sources;
+- `test_the_matrix_covers_every_path_the_module_docstring_claims`, which now checks that each
+  claimed row's own "cascades" column reads "yes";
+- five new tests:
+  - the `content_hash` conflict;
+  - a hashless object matched by its own pk;
+  - a failed cascade rolls the upsert back;
+  - an upsert not writing the column leaves the chunks alone, with no SQL sent to
+    `content_chunks`;
+  - `abulk_create`.
+
+**Deliberate breaks.** The table below was built by script from each run's JUnit XML. The run
+used `apps/core/tests/test_visibility_cascade.py` with `--create-db`, restoring
+`apps/core/visibility.py` byte for byte after every break; its SHA-256 matched afterwards. The
+coordinating session rebuilt the per-break counts from the same XML with its own script, and they
+agree.
+
+| break | description | pytest exit | restored |
+|---|---|---|---|
+| B0 | baseline: no break | 0 | True |
+| B1 | bulk_create delegates straight to super (no cascade at all) | 1 | True |
+| B2 | rows identified by obj.pk only | 1 | True |
+| B3 | no atomic() around the INSERT and the re-stamp | 1 | True |
+| B4 | update_fields guard removed: every upsert cascades | 1 | True |
+| B5 | extra: an object with a NULL key matched by its values (IS NULL), not by its pk | 1 | True |
+| B6 | extra: the docstring table's upsert row reverted to the known hole | 1 | True |
+| B7 | extra: "pk" in unique_fields not translated to the pk's name | 1 | True |
+
+| new or changed test | B0 | B1 | B2 | B3 | B4 | B5 | B6 | B7 |
+|---|---|---|---|---|---|---|---|---|
+| `test_every_orm_write_path_that_reaches_the_column_keeps_the_condition[document-bulk_create(update_conflicts=True)]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
+| `test_every_orm_write_path_that_reaches_the_column_keeps_the_condition[meeting-bulk_create(update_conflicts=True)]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
+| `test_the_matrix_covers_every_path_the_module_docstring_claims[document]` | pass | pass | pass | pass | pass | pass | FAIL | pass |
+| `test_the_matrix_covers_every_path_the_module_docstring_claims[meeting]` | pass | pass | pass | pass | pass | pass | FAIL | pass |
+| `test_an_upsert_conflicting_on_content_hash_re_stamps_the_stored_rows_chunks` | pass | FAIL | FAIL | pass | pass | pass | pass | pass |
+| `test_a_hashless_object_in_a_content_hash_upsert_is_matched_by_its_own_pk` | pass | pass | pass | pass | pass | FAIL | pass | pass |
+| `test_a_failed_cascade_rolls_the_upsert_back[document]` | pass | FAIL | pass | FAIL | pass | pass | pass | FAIL |
+| `test_a_failed_cascade_rolls_the_upsert_back[meeting]` | pass | FAIL | pass | FAIL | pass | pass | pass | FAIL |
+| `test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks[document]` | pass | pass | pass | pass | FAIL | pass | pass | pass |
+| `test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks[meeting]` | pass | pass | pass | pass | FAIL | pass | pass | pass |
+| `test_abulk_create_reaches_the_same_cascade[document]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
+| `test_abulk_create_reaches_the_same_cascade[meeting]` | pass | FAIL | pass | pass | pass | pass | pass | FAIL |
+
+Other tests in the file that a break also fails:
+- B1: none
+- B2: none
+- B3: none
+- B4: none
+- B5: none
+- B6: none
+- B7: none
+
+Failures per run (whole file, 52 tests): B0 0, B1 7, B2 1, B3 2, B4 2, B5 1, B6 2, B7 6
+
+**Test counts.** The cascade file now has 52 tests, up from 44: the 2 pinned tests went and 10
+new cases came. The whole suite was run in four parts, each with `--create-db`: 6,130 passed,
+which is the full collected count. `makemigrations --check --dry-run` reports no changes: the
+change is a queryset method.
+
+**What it does not cover.**
+
+- **Raw SQL and `psql`**, as before.
+- **A future `UniqueConstraint(nulls_distinct=False)` used as the conflict target** would let a
+  NULL key conflict, and the pk match would then miss the row it updated. Neither source declares
+  one; the code comment says so.
+- **Reading the scope back** is untested on an expression value. After an upsert the stored scope
+  equals the object's own list (`EXCLUDED`) unless that list is an SQL expression, and no test
+  upserts one. What reading back does here is find the row's real pk.
+- **The `update_fields` guard only saves work.** Since the scope is read back from the database,
+  removing it would write no wrong stamp, only extra statements. Its test catches that by
+  capturing the SQL sent.
+- **One database only.** `atomic()` without `using` and `_default_manager`, as `update()` already
+  assumes.
+- **The explicit signature** copies Django 5.2.17's, so a keyword a later Django adds would raise
+  `TypeError` until the override is updated. That is a loud failure, not a silent one.
+
+**Records left as written.** These are dated records of the hole as it then stood, and they stay
+true of their dates:
+
+- D-47's table and paragraph, which now carry a dated note pointing here;
+- D-49's list of what the Stage 4 security review deferred;
+- D-53's two mentions, and D-61's verbatim Stage 4 audit;
+- D-73, FR-15's deletion ("stays pinned, not closed");
+- `docs/stage-4-open-items.md:130`.
+
+The live claims changed in the same commit as the code: the `visibility.py` docstring, the
+`scoped_documents` docstring, `apps/api/answers.py`, and the docstrings of
+`test_source_rows_fail_closed.py` and `test_fr12_traceability_survives_reprocess.py`.
+
+**The number and the branch.** On 30 November 2026, before the first commit, no branch on GitHub
+or locally, no worktree and no open pull request mentioned D-144. The highest number anywhere was
+D-143, on `main` at `3b25cc7` (PR #130). The fix is `fix/FR-11-upsert-restamps-chunks`.
