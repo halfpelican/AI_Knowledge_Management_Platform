@@ -1181,7 +1181,8 @@ answers at once:
   ingesting: the upload's 400, 403, 409, 413 and 415, the meeting's 400 and 403, reprocess's
   404, 409 and the 422 for a missing original, and classify's 404 and 403. Those are answered as
   before. The one exception is reprocess while another request holds the document's row (a
-  reprocess running, a deletion, a classification being confirmed): it then asks for the slot
+  reprocess running, a deletion, or a classification, a tag or a summary being written to the
+  document): it then asks for the slot
   before it waits for the row, so this 429 comes first, and no thread waits on the row for a
   request the slot would refuse (D-145). A 422 for content stored but not indexed is ingestion's own outcome, reached inside the
   slot, and so is classify's 422 for no extracted text: while the slot is held, a classify of a

@@ -2106,8 +2106,8 @@ def lock_meeting_or_404(request, meeting):
     ``lock_document_or_404``'s twin (D-145), read through ``scoped_meetings`` for the same reason
     (D-53). ``delete_meeting`` locks the same row first, and so do the other writers of a
     meeting's summary and action items (``request_summary``, ``add_action_item`` and a run's
-    ``_store``), so under this lock the meeting and its items stand still until the reply has been
-    decided.
+    ``_store``), so under this lock the meeting stands still, and so does every write to its items
+    but the item DELETE's, which takes only the item's row; the PATCH locks that row too.
     """
     locked = (
         scoped_meetings(role_name=permission_scope(request.user))
@@ -2175,10 +2175,10 @@ class MeetingDetailView(APIView):
 # the caller's scope and one that does not exist are one 404 (invariant 1). The three that write
 # then check ``contribute_content`` inside the method, after that lookup, as FR-10's routes and the
 # deletes check theirs (D-73's order): a permission class would answer 403 first and confirm the
-# meeting exists. The three that write, and the summary POST, then lock the meeting's row
+# meeting exists. The add, the PATCH and the summary POST then lock the meeting's row
 # (``lock_meeting_or_404``) and decide the rest under it: a meeting deleted before that lock is the
 # lookup's own 404, word for word, and one deleted after it waits until the reply is decided
-# (D-143, D-145).
+# (D-143, D-145). The item DELETE takes no meeting lock; the PATCH locks the item's row against it.
 
 
 def summary_response(request, view, meeting, *, too_short: bool = False):
@@ -2228,8 +2228,8 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
     lookup's own 404, word for word** (D-143, D-145). One deleted while a lock is held waits for
     it. The POST holds the meeting's row lock twice:
 
-    - **From the permission check to the run's commit.** The too-short 422, the run and its reply
-      are decided under it. A meeting deleted before it is the 404, with no run written or
+    - **From the permission check to the run's commit.** The too-short 422, with its reply, and
+      the run are decided under it; the reply for a run is read under the second lock. A meeting deleted before it is the 404, with no run written or
       started.
     - **While the reply is read.** The run is started as its transaction commits, and a run the
       server has no room for is queued then, so the reply is read after that commit to report
@@ -2588,7 +2588,8 @@ class DocumentReprocessView(APIView):
     **D-85's order is kept without a thread waiting on a busy row** (the security review of
     ``c812d5b``, finding 1). The lock is first asked for without waiting. Free, the 404, the 409 and
     the 422 are decided under it, and only then is the slot taken, as before. Held by another
-    request (a reprocess running, a deletion, a classification being confirmed), the slot is taken
+    request (a reprocess running, a deletion, or a classification, a tag or a summary being written
+    to the document), the slot is taken
     first, so that this user's second reprocess of a document is the 429 at once, and only then
     does the route wait for the row and decide the rest under it. In that one case the 429 comes
     before the 404, the 409 and the 422; it depends only on the caller's own slot.
