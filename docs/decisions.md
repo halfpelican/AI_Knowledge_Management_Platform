@@ -25248,7 +25248,7 @@ and left it for FR-15's bulk visibility editing, which was never built.
 
 **The decision.** `VisibilityCascadeQuerySet` gains a `bulk_create` override, so an upsert through
 `objects`, a related manager or `abulk_create` cascades like every other write through them. Three
-older holes in the same cascade were found by the reviews and closed with it. Each dated from
+older holes in the same cascade were found during the work, by the reviews and by the session that built it, and closed with it. Each dated from
 D-47's override, and nothing in the repository reached any of them:
 
 - `save(update_fields=<an iterator>)` crashed, because the mixin's guard consumed the iterator
@@ -25257,9 +25257,11 @@ D-47's override, and nothing in the repository reached any of them:
   guard read `update_fields` from the keywords alone, so `save(False, False, None, ["status"])` on
   a stale instance pushed its wider in-memory scope onto the chunks while Django wrote only
   `status`.
-- `update()` read its keys and ran its UPDATE in two statements. Under READ COMMITTED, a row that
-  another connection committed into the filter between them was updated but never re-stamped.
-  Measured with two connections.
+- `update()` raced with other connections in two places, both measured. It read its keys and
+  ran its UPDATE in two statements, so under READ COMMITTED a row committed into the filter
+  between them was updated but never re-stamped. And its read-back took no lock, so a commit
+  re-scoping a row that had left the filter could land between the read-back and the re-stamp,
+  leaving that row's chunks at the scope read back: possibly wider than the source.
 
 **How it works.**
 
@@ -25269,29 +25271,41 @@ D-47's override, and nothing in the repository reached any of them:
     Django's return value is returned.
   - It cascades only when `update_conflicts` is set and `update_fields` names the column, as
     `save(update_fields=…)` mirrors what the save wrote.
-  - The INSERT, the read-back and the re-stamp run inside one `atomic()`. An empty batch returns
-    before anything is read, as Django's own does.
+  - The INSERT, the read-back and the re-stamp run inside one `atomic()`. An empty batch issues no
+    SQL, as Django's own does.
   - **The rows are found by their `unique_fields` values, not by `obj.pk`.** Both sources have a
     Python-side `uuid4` primary key, so every object has a pk before the INSERT. A conflict on
     `Document.content_hash` updates a stored row whose pk is different, and Django leaves
     `obj.pk` as it was.
-  - An object with a NULL key cannot have conflicted under a plain unique constraint, so it is
-    matched by its own pk, and only while those columns are NULL. Under a future NULLS NOT
-    DISTINCT constraint, such an object is refused rather than missed.
-  - **Each row is counted once, by its values as sent to the database** (the field's
-    `get_prep_value`), not as Python compares them. In a varchar column, 1, True and 1.0 are three
-    rows; a UUID and its string, or 7 and "7", name one. With `batch_size`, two objects can name
-    one row from separate statements.
-  - **If fewer rows come back than were written, the upsert is refused.** `UpsertCascadeError` is
-    raised inside the `atomic()`, so the INSERT rolls back. That covers a value the database
-    stores differently from how it was sent: varchar drops spaces padded past its length, so a
-    padded `content_hash` conflicts with the stored row but no longer finds it.
+  - The code states four rules for finding and counting those rows. The examples are examples,
+    not a list of cases:
+    1. **An expression as a pk or key value is refused before the INSERT**, with
+       `UpsertCascadeError`. The database computes it, so the rows written could not be found
+       again. Example: a `RawSQL` subquery resolved to one row at the INSERT and another at the
+       read-back. This is stricter than stock Django, which accepts such calls.
+    2. **Objects are matched and counted by their key values as sent to the database** (the
+       field's `get_prep_value`), not as Python compares them. Examples: in a varchar column 1,
+       True and 1.0 are three rows; a UUID and its string, or 7 and "7", name one.
+    3. **An object with a NULL in its key is matched on its whole key**, its NULL columns required
+       to be NULL, and on its pk. Under a plain unique constraint NULL never conflicts, so such an
+       object was inserted under its own pk. Under a NULLS NOT DISTINCT constraint, single-column
+       or composite, the term finds no other row, and rule 4 refuses the upsert.
+    4. **A read-back that finds fewer rows than were counted rolls the upsert back**, with
+       `UpsertCascadeError` raised inside the `atomic()`. Example: varchar drops spaces padded
+       past its length, so a padded `content_hash` conflicts with the stored row but no longer
+       finds it.
+  - With `batch_size`, two objects can name one row from separate statements, and that row counts
+    once.
   - The stored scope is read back and the chunks are re-stamped by one helper,
     `_restamp_stored_scopes`, which `update()` now shares.
-- **`update()`.** The UPDATE is held to the keys just read, still under the queryset's own
-  filter. A row that enters the filter between the read and the UPDATE is not updated at all, and
-  the count returned does not include it. A row that leaves the filter in between is not updated,
-  as before. Without a race, nothing changes.
+- **`update()`** follows two rules for concurrency:
+  - **The UPDATE touches only rows it read that still match.** It is held to the keys just read,
+    still under the queryset's own filter. A row that enters the filter between the read and the
+    UPDATE is not updated at all, and the count returned does not include it.
+  - **The read-back is locked** (`select_for_update()`). A concurrent re-scope either committed
+    before the read-back, and is read, or waits until this transaction commits, and its own
+    cascade runs after.
+  - Without a race, nothing changes.
 - **`save()`.**
   - Positional arguments are read as the keywords they stand for, in Django's own order, with
     Django's deprecation warning and its two errors (too many arguments, a name given twice). Only
@@ -25310,8 +25324,9 @@ were run and deleted.
 - In one statement, Postgres refuses two objects naming one row ("ON CONFLICT DO UPDATE command
   cannot affect row a second time"). With `batch_size=1` both succeed, leave one row, and the
   second object's scope wins.
-- A NULL-key term and a value term cannot land on one row. Every attempt raised `IntegrityError`
-  on the primary key.
+- Under the current plain unique constraint, a NULL-key term and a value term cannot land on one
+  row: every attempt raised `IntegrityError` on the primary key. Under a NULLS NOT DISTINCT
+  constraint they can, which is why rule 3 matches the whole key.
 - `CharField.get_prep_value` gives `str(value)` for anything not already a string or None: 1 →
   '1', True → 'True', 1.0 → '1.0', Decimal("1.00") → '1.00'. A stock `bulk_create` sends and
   stores exactly that. `UUIDField.get_prep_value` gives the same `uuid.UUID` for a UUID, its
@@ -25353,7 +25368,18 @@ were run and deleted.
     errors in this entry and the code's prose. Two of them, a false statement and a reference to a
     section that did not exist, it asked to be fixed before merge.
   - **Closed in `7b30443`**, with 8 new cases, and in this entry's text.
-- The final checks of `7b30443` are recorded at the end of this entry.
+- **Final check of `3a2b82f`.**
+  - **Security: PASS WITH NOTES.** N1–N4 closed. New: a composite NULLS NOT DISTINCT constraint
+    fooled the NULL-key term; an expression as a unique key slipped past the count; the narrower
+    `update()` race reproduced, and could widen; and one wording slip about `RuntimeError`.
+  - **Audit: COMPLETE WITH NOTES.** The branch met the definition of done, and its six earlier
+    notes were closed. New: three documentation notes on this entry: a pointer to a section that
+    did not exist yet, an unqualified measured fact, and the narrower race left with no reason or
+    owner. CI run 46373311976 on `3a2b82f` passed both jobs.
+  - **Closed in `fe81db6`**, with 5 new cases, and in this entry's text. The narrower race is
+    closed, so it needs no owner.
+- The checks of the final code, `fe81db6`, are recorded under "Final checks" at the end of this
+  entry.
 
 **For Benjamin to confirm.** Two choices the session made:
 
@@ -25368,25 +25394,27 @@ were run and deleted.
 
 `UpsertCascadeError` subclasses `RuntimeError`, not a database error, on purpose. The project
 turns `IntegrityError` into a 409 duplicate or a name clash, and a startup check reads
-`DatabaseError` as the database being unavailable. The one handler in `apps/` that names
-`RuntimeError`, in `apps/ingestion/audio.py`, wraps WAV header decoding, which runs no upsert.
+`DatabaseError` as the database being unavailable. `ValueError` was not used for the expression
+refusal either: several production parsing paths catch it and would read a refusal as bad input.
+The one production handler that names `RuntimeError`, in `apps/ingestion/audio.py`, wraps WAV
+header decoding, which runs no upsert.
 
 **Deliberate breaks.** The tables below were built by script from the final run's JUnit XML.
 
 - The run used `apps/core/tests/test_visibility_cascade.py` with `--create-db`.
-- `apps/core/visibility.py` was restored byte for byte after each of the 26 runs. Its SHA-256
-  matched afterwards, `74f6295d…`, the file committed as `7b30443`.
-- R0 is informational: the re-reviewed file, `d70b6a8`, against the final tests. It reproduces
-  every fault the re-review reported.
+- `apps/core/visibility.py` was restored byte for byte after each of the 29 runs. Its SHA-256
+  matched afterwards, `180be8d7…`, the file committed as `fe81db6`.
+- R0 is informational: the file as finally checked, `3a2b82f`, against the final tests. It fails
+  the 7 new or changed cases for the reasons the final check reported.
 - The coordinating session rebuilt the per-run counts from the same XML with its own script, and
   they agree.
-- Every D-144 test case (69 of the file's 109) fails under at least one break, and every break
+- Every D-144 test case (74 of the file's 114) fails under at least one break, and every break
   fails at least one test.
 
 | run | description | pytest exit | restored |
 |---|---|---|---|
 | B0 | baseline: no break | 0 | True |
-| R0 | informational: visibility.py as committed in d70b6a8 (round 3, re-reviewed) | 1 | True |
+| R0 | informational: visibility.py as committed in 3a2b82f (round 4, finally reviewed) | 1 | True |
 | B1 | bulk_create hands straight to super() (no cascade at all) | 1 | True |
 | B2 | rows identified by obj.pk only | 1 | True |
 | B3 | no atomic() around the INSERT and the re-stamp | 1 | True |
@@ -25407,49 +25435,56 @@ turns `IntegrityError` into a 409 duplicate or a name clash, and a startup check
 | B18 | save(): no deprecation warning for positional arguments | 1 | True |
 | B19 | save(): positional arguments read in the wrong order (using and update_fields swapped) | 1 | True |
 | B20 | upsert terms keyed by the raw Python value (the old reading) | 1 | True |
-| B21 | no isnull on a NULL key's term: matched by pk alone | 1 | True |
+| B21 | no isnull on a NULL key's term | 1 | True |
 | B22 | update() not restricted to the keys read (the old reading) | 1 | True |
+| B23 | a NULL key's term without its non-NULL key values | 1 | True |
+| B24 | an expression as a pk or key value not refused | 1 | True |
+| B25 | update()'s read-back not locked (no select_for_update) | 1 | True |
 | BX1 | the auditor's BX1: only the first object is matched and re-stamped | 1 | True |
 | BX2 | the auditor's BX2: every written row stamped with the first stored row's scope | 1 | True |
 
 Each test's failing cases out of its cases, per run:
 
-| test (round) | B0 | R0 | B1 | B2 | B3 | B4 | B5 | B6 | B7 | B8 | B9 | B10 | B11 | B12 | B13 | B14 | B15 | B16 | B17 | B18 | B19 | B20 | B21 | B22 | BX1 | BX2 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `matrix[*-bulk_create(update_conflicts=True)]` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_the_matrix_covers_every_path_the_module_docstring_claims` (1) | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_an_upsert_conflicting_on_content_hash_re_stamps_the_stored_rows_chunks` (1) | pass 1 | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
-| `test_a_hashless_object_in_a_content_hash_upsert_is_matched_by_its_own_pk` (1) | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
-| `test_a_failed_cascade_rolls_the_upsert_back` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks` (1) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_abulk_create_reaches_the_same_cascade` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_a_related_manager_upsert_cascades_too` (2) | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
-| `test_one_upsert_narrowing_two_sources_to_different_scopes_re_stamps_each` (2) | pass 4 | pass 4 | FAIL 4/4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | FAIL 4/4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | FAIL 4/4 | FAIL 4/4 |
-| `test_one_upsert_with_two_content_hash_conflicts_re_stamps_both_stored_rows` (2) | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 |
-| `test_two_objects_naming_one_row_from_separate_statements_count_as_one_row` (2) | pass 1 | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
-| `test_an_upsert_given_unique_fields_as_an_iterator_still_re_stamps` (2) | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
-| `test_an_upsert_given_update_fields_as_an_iterator_naming_the_column_cascades` (2) | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
-| `test_an_upsert_given_update_fields_as_an_iterator_not_naming_the_column_succeeds` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
-| `test_an_empty_upsert_without_unique_fields_returns_an_empty_list` (2) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_an_upsert_whose_key_the_database_stores_differently_is_refused_and_rolled_back` (2) | pass 1 | pass 1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
-| `test_a_save_given_update_fields_as_an_iterator_naming_the_column_cascades` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
-| `test_a_save_given_update_fields_as_an_iterator_not_naming_the_column_succeeds` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
-| `test_a_positional_update_fields_not_naming_the_column_leaves_the_chunks_at_the_stored_scope` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_a_positional_update_fields_naming_the_column_cascades` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_a_save_argument_given_positionally_and_by_keyword_raises_and_writes_nothing` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_too_many_positional_save_arguments_raise_and_write_nothing` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_keys_python_calls_equal_but_the_database_stores_apart_count_as_two_rows` (4) | pass 3 | FAIL 3/3 | FAIL 3/3 | FAIL 3/3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | FAIL 3/3 | pass 3 | pass 3 | FAIL 3/3 | FAIL 3/3 |
-| `test_one_row_named_by_its_uuid_and_by_its_string_counts_as_one` (4) | pass 2 | FAIL 2/2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 |
-| `test_one_row_named_by_7_and_by_its_text_counts_as_one` (4) | pass 1 | FAIL 1/1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 |
-| `test_a_null_key_upsert_that_updated_another_row_is_refused` (4) | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 |
-| `test_a_row_another_connection_moves_into_the_filter_mid_update_is_left_alone` (4) | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 |
+| test (round) | B0 | R0 | B1 | B2 | B3 | B4 | B5 | B6 | B7 | B8 | B9 | B10 | B11 | B12 | B13 | B14 | B15 | B16 | B17 | B18 | B19 | B20 | B21 | B22 | B23 | B24 | B25 | BX1 | BX2 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `matrix[*-bulk_create(update_conflicts=True)]` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_the_matrix_covers_every_path_the_module_docstring_claims` (1) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_an_upsert_conflicting_on_content_hash_re_stamps_the_stored_rows_chunks` (1) | pass 1 | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_hashless_object_in_a_content_hash_upsert_is_matched_by_its_own_pk` (1) | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_failed_cascade_rolls_the_upsert_back` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks` (1) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_abulk_create_reaches_the_same_cascade` (1) | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_a_related_manager_upsert_cascades_too` (2) | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_one_upsert_narrowing_two_sources_to_different_scopes_re_stamps_each` (2) | pass 4 | pass 4 | FAIL 4/4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | FAIL 4/4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | pass 4 | FAIL 4/4 | FAIL 4/4 |
+| `test_one_upsert_with_two_content_hash_conflicts_re_stamps_both_stored_rows` (2) | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 |
+| `test_two_objects_naming_one_row_from_separate_statements_count_as_one_row` (2) | pass 1 | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_an_upsert_given_unique_fields_as_an_iterator_still_re_stamps` (2) | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_an_upsert_given_update_fields_as_an_iterator_naming_the_column_cascades` (2) | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_an_upsert_given_update_fields_as_an_iterator_not_naming_the_column_succeeds` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_an_empty_upsert_without_unique_fields_returns_an_empty_list` (2) | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_an_upsert_whose_key_the_database_stores_differently_is_refused_and_rolled_back` (2) | pass 1 | pass 1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_save_given_update_fields_as_an_iterator_naming_the_column_cascades` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_a_save_given_update_fields_as_an_iterator_not_naming_the_column_succeeds` (2) | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | FAIL 6/6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 | pass 6 |
+| `test_a_positional_update_fields_not_naming_the_column_leaves_the_chunks_at_the_stored_scope` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_a_positional_update_fields_naming_the_column_cascades` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_a_save_argument_given_positionally_and_by_keyword_raises_and_writes_nothing` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_too_many_positional_save_arguments_raise_and_write_nothing` (3) | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_keys_python_calls_equal_but_the_database_stores_apart_count_as_two_rows` (4) | pass 3 | pass 3 | FAIL 3/3 | FAIL 3/3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | FAIL 3/3 | pass 3 | pass 3 | pass 3 | pass 3 | pass 3 | FAIL 3/3 | FAIL 3/3 |
+| `test_one_row_named_by_its_uuid_and_by_its_string_counts_as_one` (4) | pass 2 | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 |
+| `test_one_row_named_by_7_and_by_its_text_counts_as_one` (4) | pass 1 | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_null_key_upsert_that_updated_another_row_is_refused` (4) | pass 1 | pass 1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_row_another_connection_moves_into_the_filter_mid_update_is_left_alone` (4) | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_a_null_key_upsert_under_a_composite_nulls_not_distinct_constraint_is_refused` (5) | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 |
+| `test_an_upsert_given_an_expression_as_a_key_is_refused_before_anything_is_written` (5) | pass 1 | FAIL 1/1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 |
+| `test_an_upsert_given_an_expression_as_a_pk_is_refused_before_anything_is_written` (5) | pass 2 | FAIL 2/2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | pass 2 | FAIL 2/2 | pass 2 | pass 2 | pass 2 |
+| `test_a_row_read_but_not_updated_stays_locked_until_its_chunks_are_re_stamped` (5) | pass 1 | FAIL 1/1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | pass 1 | FAIL 1/1 | pass 1 | pass 1 |
 
-No break fails any test outside D-144's cases. Failures per run (whole file, 109 tests, 69 of them D-144's): B0 0, R0 10, B1 35, B2 10, B3 4, B4 2, B5 2, B6 2, B7 25, B8 6, B9 12, B10 2, B11 2, B12 12, B13 4, B14 2, B15 2, B16 2, B17 2, B18 8, B19 4, B20 6, B21 1, B22 1, BX1 9, BX2 9
+No break fails any test outside D-144's cases. Failures per run (whole file, 114 tests, 74 of them D-144's): B0 0, R0 7, B1 39, B2 10, B3 5, B4 2, B5 3, B6 2, B7 27, B8 6, B9 12, B10 2, B11 3, B12 12, B13 4, B14 2, B15 2, B16 2, B17 2, B18 8, B19 4, B20 6, B21 1, B22 1, B23 1, B24 3, B25 1, BX1 9, BX2 9
 
-**Test counts.** The cascade file has 109 tests, up from 44: the 2 pinned tests went and 67 new
-cases came. The whole suite was run in parts, each with `--create-db`: 6,187 passed, the full
-collected count. `apps/core` passed in one run with the race test inside it. `makemigrations
---check --dry-run` reports no changes.
+**Test counts.** The cascade file has 114 tests, up from 44: the 2 pinned tests went and 72 new
+cases came. The whole suite was run in parts, each with `--create-db`: 6,192 passed, the full
+collected count. `apps/core` passed in one run with both transactional tests inside it.
+`makemigrations --check --dry-run` reports no changes.
 
 **What the cascade still does not reach.** The module docstring's table lists seven routes as
 "no". Closing any of the first five is Benjamin's decision:
@@ -25474,17 +25509,15 @@ repository uses any of them on a source.
 
 **Other limits.**
 
-- **A narrower race is left in `update()`, named in the fourth round and not changed.** It needs a
-  row that was read and then left the filter before the UPDATE, so it is neither updated nor
-  locked. A third connection must then re-scope that row between `update()`'s read-back and its
-  re-stamp, which would leave that row's chunks at the scope read back while the source holds the
-  newer one. Adding `select_for_update()` to the read-back would close it.
-- The NULLS NOT DISTINCT test changes the constraint inside its own transaction and relies on
-  Postgres's transactional DDL. Marked `transaction=True`, it would leave the changed constraint
-  for later tests.
-- An expression used as a unique value is keyed by `get_prep_value` of the expression: for a
-  `CharField` that can only cause a refusal, and for a `UUIDField` it raises inside the `atomic()`
-  and rolls back. Not tested.
+- **The lock test shows the mechanism, not the overlap.** It shows the row stays locked through
+  the re-stamp window: a competing write times out. That the competing write then runs its own
+  cascade after this transaction commits is shown in sequence, not as two live transactions
+  overlapping, because a blocking join would deadlock the test.
+- **The tests build one example of each rule.** The rules are stated in general, and the test
+  docstrings say each test is an example.
+- The two NULLS NOT DISTINCT tests change the constraint inside their own transaction, and rely
+  on Postgres's transactional DDL and on running their DDL before writing any `documents` row.
+  Marked `transaction=True`, they would leave the changed constraint for later tests.
 - Reading the scope back is untested on an expression value. After an upsert the stored scope
   equals the object's own list unless that list is an SQL expression.
 - One database only: `atomic()` without `using`, and `_default_manager`, as `update()` already
@@ -25517,4 +25550,8 @@ D-143, on `main` at `3b25cc7` (PR #130). The branch is `fix/FR-11-upsert-restamp
 - `8d65001` and `d70b6a8`, this record;
 - `9e71afe`, the first review's fixes;
 - `26b1f20`, the positional `save()` fix;
-- `7b30443`, the re-review's fixes.
+- `7b30443`, the re-review's fixes;
+- `3a2b82f`, this record again;
+- `fe81db6`, the final check's fixes.
+
+**Final checks.** Pending at this commit: the security check and the requirements audit of `fe81db6`, and CI on the pushed branch. They are recorded here when they return.
