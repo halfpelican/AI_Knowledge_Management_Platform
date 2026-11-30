@@ -24,9 +24,13 @@ mistake is corrected and the only visible fix is a re-index of material whose ve
 never wrong.
 """
 
+import re
+
 import pytest
+from asgiref.sync import async_to_sync
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
+from django.test.utils import CaptureQueriesContext
 
 import apps.core.visibility as visibility
 from apps.ai.testing import STUB_EMBEDDING_MODEL
@@ -48,6 +52,7 @@ ADMINISTRATOR_ONLY = [ADMINISTRATOR_ROLE_NAME]
 EMPLOYEE_ONLY = [EMPLOYEE_ROLE_NAME]
 
 EMBEDDING = [0.25] * settings.EMBEDDING_DIMENSION
+CONTENT_HASH = "c" * 64  # the length of the SHA-256 hex digest FR-08 stores
 
 
 def make_chunk(*, source_type, source_id, roles, index=0, text="A passage."):
@@ -64,12 +69,13 @@ def make_chunk(*, source_type, source_id, roles, index=0, text="A passage."):
     )
 
 
-def make_document(uploader, *, roles, chunks=2):
+def make_document(uploader, *, roles, chunks=2, content_hash=None):
     document = Document.objects.create(
         title="Board remuneration review",
         file_type="pdf",
         uploaded_by=uploader,
         visible_to_roles=roles,
+        content_hash=content_hash,
     )
     for index in range(chunks):
         make_chunk(
@@ -513,6 +519,19 @@ def _narrow_by_update_or_create(source):
     )
 
 
+def _narrow_by_bulk_create_upsert(source):
+    """``INSERT ... ON CONFLICT DO UPDATE`` over the source's own row: no ``save()``, no
+    ``update()`` (D-144). The conflict target is ``"pk"`` here; a conflict on another unique
+    column, where ``obj.pk`` is not the row written, has its own test below."""
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+    type(source).objects.bulk_create(
+        [source],
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["pk"],
+    )
+
+
 WRITE_PATHS = {
     "save": _narrow_by_save,
     "save(update_fields)": _narrow_by_save_with_update_fields,
@@ -521,6 +540,7 @@ WRITE_PATHS = {
     "expression update": _narrow_by_expression_update,
     "bulk_update()": _narrow_by_bulk_update,
     "update_or_create()": _narrow_by_update_or_create,
+    "bulk_create(update_conflicts=True)": _narrow_by_bulk_create_upsert,
 }
 
 
@@ -547,15 +567,22 @@ def test_the_matrix_covers_every_path_the_module_docstring_claims(source):
     """The docstring's table and this file must not drift apart.
 
     D-47's table was wrong for thirteen days in the direction that suppresses tests. This
-    asserts that each path named as covered in ``apps/core/visibility.py`` appears in the
-    matrix above, so adding a row to the prose without adding a case here fails.
+    asserts that each path below is marked as cascading in the table in
+    ``apps/core/visibility.py``, read from that row's own column so that a row flipped back to
+    "no" fails, and that it appears in the matrix above. The upsert joined the list under
+    D-144; until then the table called it a known hole, and a test pinned that.
     """
     import apps.core.visibility as module
 
     claimed = module.__doc__
-    for path in ("save()", "QuerySet.update()", "bulk_update()", "update_or_create()"):
-        assert path in claimed
-    assert "bulk_create(update_conflicts=True" in claimed
+    for path in (
+        "``save()``",
+        "``QuerySet.update()``",
+        "``bulk_update()``",
+        "``update_or_create()``",
+        "``bulk_create(update_conflicts=True, update_fields=[...])``",
+    ):
+        assert re.search(rf"^{re.escape(path)}\s{{2,}}\**yes", claimed, re.MULTILINE), path
     assert set(WRITE_PATHS) >= {
         "save",
         "save(update_fields)",
@@ -564,49 +591,151 @@ def test_the_matrix_covers_every_path_the_module_docstring_claims(source):
         "expression update",
         "bulk_update()",
         "update_or_create()",
+        "bulk_create(update_conflicts=True)",
     }
 
 
-# --- The known hole, pinned rather than believed closed -----------------------------------
+# --- bulk_create(update_conflicts=True): an INSERT neither save() nor update() sees --------
+#
+# Closed under D-144. From 25 September 2026 until then this section held one test that
+# PINNED the hole, ``test_bulk_create_upsert_is_a_known_hole_and_does_not_cascade``: it
+# asserted that an upsert left the chunks wide, so that closing the hole would fail it and the
+# failure would be the notification. Run against the fix before it was replaced, it failed for
+# both sources at exactly that assertion. The matrix above now carries the upsert; the tests
+# below cover what a conflict on the source's own pk cannot show.
 
 
-def test_bulk_create_upsert_is_a_known_hole_and_does_not_cascade(source):
-    """``bulk_create(update_conflicts=True, update_fields=["visible_to_roles"])`` does NOT
-    cascade, and this test PINS that gap instead of fixing it.
+def test_an_upsert_conflicting_on_content_hash_re_stamps_the_stored_rows_chunks(employee):
+    """The rows are found by ``unique_fields``, because ``obj.pk`` is not the row written.
 
-    It is an ``INSERT ... ON CONFLICT DO UPDATE``: it never calls ``save()`` and Django does
-    not route it through ``QuerySet.update()``, so the source row is narrowed and its chunks
-    keep the old, wider scope — invariant 2's condition is false afterwards. That is asserted
-    here **as the current behaviour**, deliberately, because an unpinned "not covered" claim
-    in a docstring is exactly how invariant 2's own falsehood survived thirteen days: nobody
-    tests what the prose says is broken, so nobody notices when it changes in either
-    direction.
+    The upsert carries a NEW instance: its own freshly generated pk, the stored document's
+    ``content_hash`` and a narrower scope. It conflicts on ``content_hash``, so Postgres
+    updates the STORED row, whose pk is the original one, and Django leaves the new instance's
+    pk as it was. A cascade keyed on ``obj.pk`` would look for a row that does not exist and
+    re-stamp nothing, leaving the stored document narrowed and its chunks wide.
 
-    Nothing in this repository upserts a source today. FR-15's bulk visibility editing is the
-    obvious first caller, and closing it is about six lines in the shape of the ``update()``
-    override. **When it is closed, this test fails** — and that failure is the notification
-    that the docstring's table needs its last row changed, which is the whole reason the
-    assertion is written this way round.
+    Documents only: ``content_hash`` is the one unique column either source has besides its
+    pk. ``Meeting`` has none, so a meeting upsert can only conflict on its pk, which the matrix
+    covers.
     """
-    source.visible_to_roles = ADMINISTRATOR_ONLY
-
-    type(source).objects.bulk_create(
-        [source],
-        update_conflicts=True,
-        update_fields=[VISIBILITY_FIELD],
-        unique_fields=["id"],
-    )
-
-    # The source row moved.
-    assert type(source)._default_manager.get(pk=source.pk).visible_to_roles == ADMINISTRATOR_ONLY
-    # The chunks did not: the hole, stated as the behaviour it currently is.
-    assert stamps_of(source) == [BOTH_ROLES, BOTH_ROLES]
-    with pytest.raises(AssertionError):
-        assert_every_chunk_carries_its_sources_scope(source)
-    # And the remedy, available to any caller that needs it today.
-    visibility.restamp_chunks(
-        source_type=source.visibility_source_type,
-        source_ids=[source.pk],
+    stored = make_document(employee, roles=BOTH_ROLES, content_hash=CONTENT_HASH)
+    incoming = Document(
+        title="Board remuneration review, uploaded again",
+        file_type="pdf",
+        uploaded_by=employee,
+        content_hash=CONTENT_HASH,
         visible_to_roles=ADMINISTRATOR_ONLY,
     )
-    assert_every_chunk_carries_its_sources_scope(source)
+    assert incoming.pk != stored.pk  # a uuid4 of its own before the INSERT
+
+    Document.objects.bulk_create(
+        [incoming],
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["content_hash"],
+    )
+
+    assert not Document.objects.filter(pk=incoming.pk).exists()  # it conflicted: no new row
+    assert assert_every_chunk_carries_its_sources_scope(stored) == ADMINISTRATOR_ONLY
+
+
+def test_a_hashless_object_in_a_content_hash_upsert_is_matched_by_its_own_pk(employee):
+    """NULL never conflicts, so an object with no hash was inserted as a row of its own.
+
+    Matching it on ``content_hash=None`` would mean ``IS NULL`` and sweep every hashless
+    document into the cascade. The bystander's chunks are put out of step through the chunk
+    table directly, which no cascade sees, so that a cascade reaching the bystander would show:
+    its chunks must be left exactly as they were.
+    """
+    bystander = make_document(employee, roles=BOTH_ROLES)  # hashless too
+    ContentChunk.objects.filter(
+        source_type=DOCUMENT_SOURCE_TYPE, source_id=bystander.pk
+    ).update(visible_to_roles=EMPLOYEE_ONLY)
+    incoming = Document(
+        title="A record with no stored original",
+        file_type="pdf",
+        uploaded_by=employee,
+        visible_to_roles=ADMINISTRATOR_ONLY,
+    )
+
+    Document.objects.bulk_create(
+        [incoming],
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["content_hash"],
+    )
+
+    assert Document.objects.get(pk=incoming.pk).visible_to_roles == ADMINISTRATOR_ONLY
+    assert stamps_of(bystander) == [EMPLOYEE_ONLY, EMPLOYEE_ONLY]
+
+
+def test_a_failed_cascade_rolls_the_upsert_back(source, monkeypatch):
+    """The upsert and its re-stamp commit together or not at all, as ``save()``'s do.
+
+    ``bulk_create`` opens an ``atomic(savepoint=False)`` of its own, but the re-stamp runs after
+    that block has closed, and inside a caller's transaction the block has no savepoint to roll
+    back to anyway. Only the override's own ``atomic()`` makes the two writes one unit, so
+    without it a failed re-stamp leaves the source narrowed and its chunks wide.
+    """
+
+    def boom(**kwargs):
+        raise RuntimeError("the cascade failed")
+
+    monkeypatch.setattr(visibility, "restamp_chunks", boom)
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    with pytest.raises(RuntimeError):
+        type(source).objects.bulk_create(
+            [source],
+            update_conflicts=True,
+            update_fields=[VISIBILITY_FIELD],
+            unique_fields=["pk"],
+        )
+
+    assert type(source).objects.get(pk=source.pk).visible_to_roles == BOTH_ROLES
+    assert stamps_of(source) == [BOTH_ROLES, BOTH_ROLES]
+
+
+def test_an_upsert_that_does_not_write_the_column_does_not_touch_the_chunks(source):
+    """The cascade mirrors what the upsert wrote, as ``save(update_fields=...)`` does.
+
+    The instance holds a scope it never writes: the upsert's ``update_fields`` is ``title``.
+    The override reads the stored scope back rather than taking the instance's, so a re-stamp
+    here would write nothing wrong, and the stamps alone cannot tell a guarded upsert from an
+    unguarded one. The statements can: none may reach the chunk table.
+    """
+    source.visible_to_roles = ADMINISTRATOR_ONLY  # never written: not in update_fields
+    source.title = "Renamed by an upsert"
+
+    with CaptureQueriesContext(connection) as queries:
+        type(source).objects.bulk_create(
+            [source],
+            update_conflicts=True,
+            update_fields=["title"],
+            unique_fields=["pk"],
+        )
+
+    stored = type(source).objects.get(pk=source.pk)
+    assert stored.title == "Renamed by an upsert"  # the upsert did write
+    assert stored.visible_to_roles == BOTH_ROLES
+    assert stamps_of(source) == [BOTH_ROLES, BOTH_ROLES]
+    assert [q["sql"] for q in queries.captured_queries if "content_chunks" in q["sql"]] == []
+
+
+def test_abulk_create_reaches_the_same_cascade(source):
+    """Django implements ``abulk_create`` as ``sync_to_async(self.bulk_create)``, so it lands on
+    the override. Driven through ``async_to_sync``, which runs that sync call on this thread and
+    so inside this test's transaction, as Django's own test case runs an async test."""
+    source.visible_to_roles = ADMINISTRATOR_ONLY
+
+    async def upsert():
+        await type(source).objects.abulk_create(
+            [source],
+            update_conflicts=True,
+            update_fields=[VISIBILITY_FIELD],
+            unique_fields=["pk"],
+        )
+
+    async_to_sync(upsert)()
+
+    assert assert_every_chunk_carries_its_sources_scope(source) == ADMINISTRATOR_ONLY

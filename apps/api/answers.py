@@ -35,10 +35,10 @@ and D-53 kept the half that was: there must not be two *copies* of the predicate
 row is now read through ``scoping.scoped_documents`` and ``scoping.scoped_meetings``, the one
 place the source predicate is written, and the keyword search reads it through the same
 helpers. While D-47's cascade holds, the chunk and the source agree and nothing changes.
-Where they disagree, which ``bulk_create(update_conflicts=True)`` or raw SQL can cause, the
-source is dropped from the panel exactly as a source row that has gone is dropped. That is
-the direction D-53 settled: returning less is a usability defect, and returning more is a
-disclosure.
+Where they disagree, which only raw SQL can now cause (``bulk_create(update_conflicts=True)``
+could too until D-144), the source is dropped from the panel exactly as a source row that has
+gone is dropped. That is the direction D-53 settled: returning less is a usability defect,
+and returning more is a disclosure.
 
 **What failing closed here does not reach.** The passage was a retrieval candidate under its
 chunk stamp, so the model was sent it, and a statement citing it survives verification.

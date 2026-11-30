@@ -164,10 +164,10 @@ def scoped_documents(*, role_name: str) -> QuerySet[Document]:
     yields nothing.
 
     **This fails closed where a source and its chunks disagree.** D-47's cascade keeps the two
-    arrays equal through every ORM write path except ``bulk_create(update_conflicts=True)``
-    and raw SQL. Where they do disagree, a caller that starts here returns less than the chunk
-    stamp would admit, never more. D-53 decided that direction: returning less is a usability
-    defect, and returning more is a disclosure.
+    arrays equal through every ORM write path, ``bulk_create(update_conflicts=True)`` included
+    since D-144, so only raw SQL can make them disagree. Where they do disagree, a caller that
+    starts here returns less than the chunk stamp would admit, never more. D-53 decided that
+    direction: returning less is a usability defect, and returning more is a disclosure.
     """
     return _in_scope(Document, role_name)
 

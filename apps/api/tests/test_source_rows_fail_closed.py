@@ -25,11 +25,11 @@ source rows, asserting each carries the predicate". This is that test, in three 
 3. **Every source-returning route fails closed on a disagreement.** The fixture builds the
    state D-53 is about: a source whose own row says Administrator-only while its chunks are
    stamped for both roles. That state is unreachable through any shipped write path while
-   D-47's cascade holds; ``bulk_create(update_conflicts=True)`` and raw SQL reach it, and here a
-   plain ``ContentChunk`` UPDATE does, because that model carries no cascade. From an Employee
-   session each route must not disclose the source: absent from a list, 404 on a detail. Each
-   absence has its mirror — the Administrator, whom the source admits, is shown it — so a
-   route returning nothing to anybody cannot pass.
+   D-47's cascade holds; raw SQL reaches it (``bulk_create(update_conflicts=True)`` did too
+   until D-144), and here a plain ``ContentChunk`` UPDATE does, because that model carries no
+   cascade. From an Employee session each route must not disclose the source: absent from a
+   list, 404 on a detail. Each absence has its mirror — the Administrator, whom the source
+   admits, is shown it — so a route returning nothing to anybody cannot pass.
 
 **What this does not test:** the statements of a live answer. The chunk stamp admitted the
 passage, so the model was sent it and its statement survives verification; failing closed on
