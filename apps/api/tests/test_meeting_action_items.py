@@ -248,8 +248,8 @@ def test_an_added_item_is_listed_after_the_extracted_ones(session_client, django
 # D-99's delete, or another person's delete of one item, can land after a write's scoped lookup. Each
 # route locks the meeting's row after its permission check and decides the rest under it (D-145), so
 # the one place a deletion can land is between that check and the lock. Each test runs the real
-# ``delete_meeting``, or deletes the item, there. A deletion after the lock waits for the reply on a
-# server; a test's one connection cannot show that, so none of these tries.
+# ``delete_meeting``, or deletes the item, there. A deletion after the lock waits for the reply; one
+# connection cannot show that, so test_action_item_edit_lock.py shows it for the PATCH, on two.
 
 
 def delete_after_the_permission_check(monkeypatch, delete):
@@ -286,20 +286,16 @@ def test_adding_to_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_write
     assert not ActionItem.objects.exists()
 
 
-@pytest.mark.parametrize("with_owner", [False, True], ids=["no_owner", "with_owner"])
 def test_editing_an_item_of_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing(
-    session_client, monkeypatch, administrator, with_owner
+    session_client, monkeypatch, administrator
 ):
-    """The lookup's own 404, word for word, and no item is written. Until D-145 the PATCH took no
-    lock: its save found no row, inserted one, and the insert's foreign key to the meeting failed,
-    an unhandled 500 on a server. (A test's transaction checks that key only at its end, so here
-    the old code answered 200, which this test fails as surely.) With an ``owner_id`` it was the
-    400 for an owner who cannot read the meeting."""
+    """The lookup's own 404, word for word, and no item is written, whatever the body. Before D-145
+    a deletion landing here was the same 404, because the PATCH read the item after its permission
+    check; its unhandled 500 came from a deletion after that read, before the save, a window D-145
+    closes by holding the locks across it (test_action_item_edit_lock.py)."""
     meeting = a_meeting()
     item = an_item(meeting, origin="ai", passages=[1])
-    body = {"description": "Send the revised notice"}
-    if with_owner:
-        body["owner_id"] = str(administrator.id)
+    body = {"description": "Send the revised notice", "owner_id": str(administrator.id)}
     delete_after_the_permission_check(monkeypatch, lambda: delete_meeting(meeting))
 
     response = session_client.client.patch(item_url(meeting.id, item.id), body, format="json")
@@ -314,9 +310,10 @@ def test_editing_an_item_deleted_before_the_lock_is_the_scoped_404_and_does_not_
     session_client, monkeypatch
 ):
     """Another person's delete, or a Regenerate replacing an extracted item nobody had touched,
-    lands after the scoped lookup. The item is read again under the meeting's lock, so the answer
-    is the 404 an item of no meeting gets. Until D-145 the PATCH answered 200, and its save
-    re-created the item with the edit applied: marked edited, so every later Regenerate kept it."""
+    lands after the scoped lookup and before the lock. The item is read under the lock, so the
+    answer is the 404 an item of no meeting gets, and the item stays gone. A delete landing after
+    that read waits for the edit (test_action_item_edit_lock.py); until D-145 it did not, and the
+    edit's save re-created the item."""
     meeting = a_meeting()
     item = an_item(meeting, origin="ai", passages=[1])
     other = an_item(meeting, description="Book the boardroom", position=1)
