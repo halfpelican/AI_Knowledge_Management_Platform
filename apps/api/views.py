@@ -2224,8 +2224,9 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
     (NFR-20), and the body says so. There is no 503 here, because no provider call is made while
     the request is open.
 
-    **A meeting deleted after the POST's scoped lookup is the lookup's own 404, word for word**
-    (D-143, D-145). The POST holds the meeting's row lock twice:
+    **A meeting deleted after the POST's scoped lookup, and before either of its locks, is the
+    lookup's own 404, word for word** (D-143, D-145). One deleted while a lock is held waits for
+    it. The POST holds the meeting's row lock twice:
 
     - **From the permission check to the run's commit.** The too-short 422, the run and its reply
       are decided under it. A meeting deleted before it is the 404, with no run written or
@@ -2294,9 +2295,10 @@ class MeetingActionItemsView(APIView):
     loads them all (D-125's third note). DRF checks the throttle in ``initial()``, before the
     meeting is looked up, so a 429 is the same for every id.
 
-    **A meeting deleted after the scoped lookup is the lookup's own 404, word for word**, and no
-    item is written (D-143, D-145). The meeting's row is locked after the permission check, and the
-    body, the owner's scope, the cap and the item are all decided under it. Until D-145 the body was
+    **A meeting deleted after the scoped lookup and before the route locks it is the lookup's own
+    404, word for word**, and no item is written (D-143, D-145). The meeting's row is locked after
+    the permission check, and the body, the owner's scope, the cap and the item are all decided
+    under it; a deletion that arrives after the lock waits for the reply. Until D-145 the body was
     validated before any lock, so an ``owner_id`` sent for a meeting deleted by then was the 400
     for an owner who cannot read it.
     """
@@ -2331,8 +2333,9 @@ class MeetingActionItemView(APIView):
     the "action_items" throttle scope with the add.
 
     **The PATCH locks the meeting's row, then reads the item under it, locking the item's row too**
-    (D-145). A meeting or an item deleted after the scoped lookup is then the lookup's own 404, and
-    the body and the owner's scope are validated under the lock. An edit and a Regenerate, whose
+    (D-145). A meeting or an item deleted after the scoped lookup and before those locks is then
+    the lookup's own 404; a deletion that arrives after them waits for the edit. The body and the
+    owner's scope are validated under the lock. An edit and a Regenerate, whose
     ``_store`` holds the meeting's lock while it replaces the extracted items nobody touched, take
     turns: an item the Regenerate replaced first is the 404, and an item edited first is kept by
     it. Until D-145 the PATCH took no lock: a deleted meeting was an unhandled 500, and a deleted
