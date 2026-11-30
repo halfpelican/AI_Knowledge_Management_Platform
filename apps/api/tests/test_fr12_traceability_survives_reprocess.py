@@ -13,9 +13,10 @@ old chunks was deleted with them, while the ``QueryLog`` row survived still sayi
 ``answered = True``, still carrying its ``answer_text``, and still carrying
 ``retrieved_chunk_ids`` that named no row at all. It asserted a citation count of 0 on
 purpose, modelled on ``apps/core/tests/test_visibility_cascade.py::
-test_bulk_create_upsert_is_a_known_hole_and_does_not_cascade``, so that a fix would fail it and
-the failure would be the notification. D-48's 27 September qualification and D-61's gap 5
-are the records of that finding.
+test_bulk_create_upsert_is_a_known_hole_and_does_not_cascade`` (since replaced, under D-144,
+when that hole was closed), so that a fix would fail it and the failure would be the
+notification. D-48's 27 September qualification and D-61's gap 5 are the records of that
+finding.
 
 **The fix, and the notification it produced.** Retrieval migration 0003 makes the foreign key
 ``on_delete=SET_NULL`` and adds ``chunk_uuid``, which ``record_query`` writes with the same
