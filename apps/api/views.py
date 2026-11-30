@@ -13,7 +13,7 @@ from django.contrib.auth import authenticate, get_user_model, update_session_aut
 from django.contrib.auth import login as django_login
 from django.contrib.auth import logout as django_logout
 from django.core.exceptions import SuspiciousFileOperation
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import Exists, OuterRef, Prefetch
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.middleware.csrf import get_token
@@ -1593,27 +1593,48 @@ def scoped_document_or_404(request, pk):
     )
 
 
-def lock_document_or_404(request, document):
+def lock_document_or_404(request, document, *, nowait=False):
     """The document's row, locked until the caller's transaction ends; the lookup's 404 if gone.
 
     Call it inside ``transaction.atomic()``, after the scoped lookup and the permission check, and
     decide everything else under it (D-145). ``delete_document`` locks the same row first, so a
     deletion either committed before this, and the answer is the 404 an id naming no document
-    gets, or waits until the reply has been decided. The row is read again here, so every check
-    that follows reads it as it now stands, not as the scoped lookup found it.
+    gets, or arrives later and waits until the reply has been decided. The row is read again
+    here, so every check that follows reads it as it now stands, not as the scoped lookup found it.
 
     It is read through ``scoped_documents``, the lookup's own scope (D-53), so a document narrowed
     out of the caller's scope before the lock is that 404 too: it fails closed, as the lookup does.
+    ``nowait=True`` raises at once if another transaction holds the row (see
+    ``lock_document_now_or_none``).
     """
     locked = (
         scoped_documents(role_name=permission_scope(request.user))
-        .select_for_update()
+        .select_for_update(nowait=nowait)
         .filter(pk=document.pk)
         .first()
     )
     if locked is None:
         raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
     return locked
+
+
+LOCK_NOT_AVAILABLE = "55P03"  # PostgreSQL's SQLSTATE for a NOWAIT lock another transaction holds
+
+
+def lock_document_now_or_none(request, document):
+    """``lock_document_or_404``, if the row's lock is free now; None if another transaction holds it.
+
+    The lock is asked for with ``NOWAIT`` inside a savepoint, so a refusal aborts only the
+    savepoint and the caller's transaction goes on. A document that has gone is still the 404.
+    Reprocess uses it to keep D-85's order without a thread waiting on a busy row (D-145).
+    """
+    try:
+        with transaction.atomic():
+            return lock_document_or_404(request, document, nowait=True)
+    except OperationalError as exc:
+        if getattr(exc.__cause__, "sqlstate", None) != LOCK_NOT_AVAILABLE:
+            raise
+        return None
 
 
 def require_contribute_content(request, view) -> None:
@@ -2539,7 +2560,8 @@ class DocumentReprocessView(APIView):
     document outside the caller's scope is 404 rather than 403, because a 403 would
     confirm the id names something real (CLAUDE.md invariant 1). Throttled per user in the
     "ingestion" scope the upload and meeting ingest share (D-79), and it holds the same
-    in-flight slot they do (D-85), taken after the 404, the 409 and the 422.
+    in-flight slot they do (D-85), taken after the 404, the 409 and the 422 (but see D-85's order,
+    below, for a row another request holds).
 
     **No stored original is a 422 with ``NO_STORED_ORIGINAL_MESSAGE``, logged** (D-75's note of
     21 October). That covers a blank ``file_path``, a file missing from disk and a
@@ -2551,13 +2573,22 @@ class DocumentReprocessView(APIView):
     delete (which waits for the row lock held across both, D-145), still raises inside the
     transaction, which rolls back and answers 500.
 
-    **A document deleted after the scoped lookup is that lookup's own 404, word for word**, with no
-    slot taken and nothing written (D-143, D-145). The row is locked first, and the status, the
-    stored original, the slot and the reprocess itself are all decided under that lock, from the
-    row as it then stands. ``delete_document`` takes the same lock first and removes the stored
-    file only once it commits, so neither the row nor the file can go while the checks run. Until
-    D-145 the checks read what the scoped lookup had read, and a document deleted before them was
-    the 409 if that read said Indexed, or the 422 once its stored file had gone.
+    **A document deleted after the scoped lookup and before the route locks its row is that
+    lookup's own 404, word for word**, and nothing is written (D-143, D-145). The status, the stored
+    original, the slot and the reprocess itself are all decided under that lock, from the row as it
+    then stands. ``delete_document`` takes the same lock first and removes the stored file only once
+    it commits, so a deletion that arrives after the lock waits for the reply, and neither the row
+    nor the file can go while the checks run. Until D-145 the checks read what the scoped lookup
+    had read, and a document deleted before them was the 409 if that read said Indexed, or the 422
+    once its stored file had gone.
+
+    **D-85's order is kept without a thread waiting on a busy row** (the security review of
+    ``c812d5b``, finding 1). The lock is first asked for without waiting. Free, the 404, the 409 and
+    the 422 are decided under it, and only then is the slot taken, as before. Held by another
+    request (a reprocess running, a deletion, a classification being confirmed), the slot is taken
+    first, so that this user's second reprocess of a document is the 429 at once, and only then
+    does the route wait for the row and decide the rest under it. In that one case the 429 comes
+    before the 404, the 409 and the 422; it depends only on the caller's own slot.
 
     **It takes no body, and nothing reads one** (D-124). Before D-124, DRF's CSRF check read and
     parsed a JSON body sent here, up to Django's 2.5 MiB ``DATA_UPLOAD_MAX_MEMORY_SIZE``, before the
@@ -2577,15 +2608,24 @@ class DocumentReprocessView(APIView):
         try:
             with transaction.atomic():
                 # D-145: everything below reads the row under its lock, as it now stands.
-                document = lock_document_or_404(request, document)
+                locked = lock_document_now_or_none(request, document)
+                if locked is None:
+                    # Another request holds the row. The slot first, so this user's second
+                    # request is the 429 at once rather than a thread waiting (D-85, D-145).
+                    token = take_ingestion_slot(request.user)
+                    if token is None:
+                        return ingestion_in_flight()
+                    locked = lock_document_or_404(request, document)
+                document = locked
                 refused = self._refusal(document)
                 if refused is not None:
                     return refused
-                # D-85: the upload's slot, taken after the 404, the 409 and the 422 above, so
-                # the document is left exactly as it was when it is refused.
-                token = take_ingestion_slot(request.user)
                 if token is None:
-                    return ingestion_in_flight()
+                    # D-85: the upload's slot, taken after the 404, the 409 and the 422 above,
+                    # so the document is left exactly as it was when it is refused.
+                    token = take_ingestion_slot(request.user)
+                    if token is None:
+                        return ingestion_in_flight()
                 try:
                     outcome = reprocess_document(document)
                 except IntegrityError:
