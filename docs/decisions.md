@@ -5655,6 +5655,14 @@ slice of item 9 that the measurement needs · **Concerns:** Objective 03, NFR-08
   - The in-flight slot is extended to the three ingestion routes if that is cheap. Otherwise the
     gap is recorded here.
 
+> **Dated note, 30 November 2026 (D-145): one exception to "after each route's own refusals".**
+> Reprocess decides its 404, 409 and 422 under the document's row lock since D-145. It asks for
+> that lock without waiting first, and when the row is free its refusals still come before the
+> slot, as below. When another request holds the row, it takes the slot first and only then waits
+> for the row, so that a user's second reprocess of a document is this 429 at once instead of a
+> thread waiting on the row, which is what the slot was built to prevent. Benjamin chose that
+> shape on 30 November 2026 ("Keep D-85's order").
+
 > **Built on 27–28 October 2026, in item 6's phase 2.** This records what was built and what the
 > build found.
 >
@@ -24787,6 +24795,18 @@ item), FR-08 (reprocess), FR-15's and D-99's deletions, D-46, D-139, CLAUDE.md i
 `apps/api/views.py` · **Supersedes:** nothing. It applies D-139's rule for the classify route, "A
 document deleted meanwhile is the scoped lookup's 404, word for word", to four more routes.
 
+> **Dated note, 30 November 2026: what Benjamin decided (D-145).** He kept the fourth route's
+> behaviour, reprocess's 404, and answered the three things this entry left him. On the summary
+> POST, the add, the PATCH and reprocess, D-145 locks the source's row after the permission check
+> and decides the rest under it. That closes "Named and not fixed" item 3, the summary POST's
+> 200 in item 2, and item 1 except three of its windows: the classify route's 422, which D-145
+> does not touch; the 403, still checked before any lock and reading nothing of the source; and
+> reprocess's 429, which comes first while another request holds the document's row. The code
+> and the tests this entry describes for those windows changed with it: the three catch clauses
+> on the summary, the add and reprocess are gone, and their tests delete before the new lock,
+> or, for the summary's reply, at the end of the run's transaction. This entry is otherwise left
+> as written.
+
 **What prompted it.** D-142's review of the reference documents, on 22 November 2026, found three
 write routes that answer an unhandled `500 {"detail": "A server error occurred."}` when their
 document or meeting is deleted between the scoped lookup and the write: confirming a
@@ -25585,3 +25605,450 @@ D-143, on `main` at `3b25cc7` (PR #130). The branch is `fix/FR-11-upsert-restamp
   Its two notes on this entry, rule 3's NULLS NOT DISTINCT sentence and R0's reasons, are
   corrected above.
 - **CI:** run 46384440680 on `73f3dc1` passed both jobs: the Django suite on Postgres, and the front end's lint, build and `npm test`. CI on the final head runs with the pull request.
+
+## D-145 · Four write routes lock their document or meeting after the permission check and decide the rest under it, so a source deleted after the scoped lookup is that lookup's 404 in most of the windows D-143 left, and the action-item PATCH no longer re-creates a deleted item
+
+**Status:** Settled by Benjamin on 30 November 2026, with three things for him to confirm at
+review: the two windows closed beyond what he was told (the owner 400 and the summary POST's 200),
+the lock's reading through the caller's scope, and the PATCH's meeting lock ("Named and not fixed",
+item 1) · **Date:** 2026-11-30 · **Concerns:** FR-16 (editing and adding an action item, starting
+a summary), FR-08 (reprocess), D-143, D-85, D-53, D-125's third note, CLAUDE.md invariant 1,
+`apps/api/views.py` · **Supersedes:** D-143's "Named and not fixed" item 3; its item 2 as far as
+the summary POST's 200 goes; and its item 1 except three of its windows, the classify route's 422,
+the 403, and reprocess's 429 while another request holds the document's row. D-85's slot order
+gains one exception (its dated note of 30 November 2026). It keeps D-143's fourth route's 404.
+
+**What prompted it.** D-143 (PR #130, merged on 29 November 2026 as `3b25cc7`) left Benjamin three
+things to decide. On 30 November the session that built it explained each, with options, and he
+answered: "1. A, 2. Move the checks under the lock., 3. keep it."
+
+1. **The action-item PATCH:** option A of D-143's item 3. Lock the meeting's row, then read the item
+   again under it.
+2. **The windows D-143 named, where a route answered a 409, 422, 400 or 200 for a source deleted
+   after its scoped lookup:** move the checks under the lock, rather than accept them as D-139 had
+   accepted the classify route's 422.
+3. **D-143's reprocess fix** (`c02e3ef`): keep it. What is kept is its behaviour, the scoped 404
+   for a document deleted before the reprocess locks it. Its code is not: `c02e3ef`'s
+   `except Document.DoesNotExist` clause is removed here (`96ddda8`), because the route's own lock
+   now gives that 404, and its two tests are rewritten.
+
+Two of the windows close further than the explanation he answered said they would. It said the
+owner check "doesn't work easily" under the lock, because it runs while the body is validated, and
+it did not say the summary POST's 200 would close. Both close here by the same means as the rest:
+the route holds the lock across validation, and reads the summary POST's reply under the lock
+again. They are named here so that he can say if he wants either as it was.
+
+Later the same day the security review found that locking reprocess's row before the in-flight
+slot let every further reprocess of one document wait on that row, each holding a server thread
+(its finding 1, below). He was offered three ways out: "Slot first", which would have changed
+reprocess's slot order whenever the caller's slot is held; "Keep D-85's order", a lock asked for
+without waiting first; and "Reprocess as D-143 left it", undoing the move for reprocess alone. He
+chose "Keep D-85's order".
+
+**The number and the branch.**
+
+- **The number.** D-144 is the FR-11 branch's, `fix/FR-11-upsert-restamps-chunks`, merged as PR
+  #131 (`ef75086`) on 30 November 2026 while this branch was being reviewed. Before the push,
+  D-145 appeared on no other branch or remote branch, in no other worktree's
+  `docs/decisions.md`, in no stash and in no open pull request. This branch first wrote D-144 in
+  its commits, before that check found the FR-11 claim. The three commits were renumbered before any push: 49 lines of their files changed, each
+  only by the number, and one line in each of the three commit messages.
+- **The branch is `fix/FR-16-deleted-source-under-lock`.** Three of the four routes, and the whole
+  of the first decision, are FR-16's. Reprocess is FR-08's. Its commits are `96ddda8` and
+  `ff08375`, and two FR-16 commits touch it as well: `c812d5b`, whose scoped lock helpers both
+  routes share, and `3f70fc7`, which corrects reprocess's docstring, the contract's D-85 clause and
+  `test_ingestion_in_flight.py`'s docstrings.
+- **`main` was merged in, not rebased onto** (`ac518ae`), once PR #131 had merged, so that D-144
+  sits before this entry and the commit hashes this entry and the reprocess docstring cite stay
+  valid. At the merge, no file was changed by both branches. The suites and the breaks below ran
+  on the merge.
+
+**The decision.** One rule for the four routes: the summary POST, adding an action item, editing
+one, and reprocess. After the scoped lookup and the permission check, the route opens a transaction
+and locks the source's row, with `lock_document_or_404` or `lock_meeting_or_404`, and decides
+everything else under that lock: the body's validation, the 409 and 422 checks, the write, and the
+reply, and on reprocess the in-flight slot. `delete_document` and `delete_meeting` lock the same
+row first, and a plain `DELETE` of a locked row waits for its lock too. So a deletion has either
+committed before the route's lock, and the answer is the scoped lookup's own 404, the status and
+body an unknown or out-of-scope id gets (D-46, invariant 1), or it arrives after the lock and waits
+until the reply has been decided. The lock reads the row again, so every check after it reads the
+row as it then stands, not the copy the scoped lookup read.
+
+- **The lock reads the row through the caller's scope**, `scoped_documents` or `scoped_meetings`
+  (D-53). So a source narrowed out of that scope between the lookup and the lock fails closed with
+  the same 404, as the lookup itself would now answer. This was not one of Benjamin's choices. The
+  first version read the row through the model's manager, and the full suite's D-53 structural
+  test (`test_source_rows_fail_closed.py`) failed on those two reads: request-serving code reads
+  source rows only through the scoped helpers. `c812d5b` changed them. A named exception in that
+  test would have kept the old reads; the scoped reads are what D-53 asks for.
+- **The summary POST holds the lock twice.** Its run is started by a commit callback, and a run the
+  server has no room for is queued in that callback; the contract's `202` reports either. So the
+  reply cannot be read before the run's transaction commits. The POST takes the lock, requests the
+  run (or answers the too-short `422`, with its reply) and commits; then it takes the lock again
+  and reads the reply. A meeting deleted between the two is the 404. Its run may already have
+  reached the provider; what it stores goes with the meeting, as D-143's security review measured.
+- **The PATCH locks the item's row as well as the meeting's.** The item `DELETE` route takes no
+  meeting lock, so it is the item's own lock, taken by the PATCH's read
+  (`select_for_update(of=("self",))`), that makes such a delete wait. `edit_action_item` now saves
+  with `force_update`, so a row that has gone anyway raises rather than being inserted again. Both
+  go beyond option A's wording; option A's promised outcome needs them.
+- **Reprocess keeps D-85's order, without a thread waiting on a busy row.** It asks for the row lock
+  without waiting first (`lock_document_now_or_none`: `NOWAIT` in a savepoint, PostgreSQL's `55P03`
+  read as "busy", any other error raised). Free, the 404, the 409 and the 422 are decided under it
+  and only then is the slot taken, as D-85 has it. Held by another request (a reprocess running, a
+  deletion, or a classification, a tag or a summary being written to the document), the slot is
+  taken first, so that this user's second reprocess of a document is the 429 at once, and only then
+  does the route wait for the row and decide the rest under it. The slot is released after the
+  transaction commits.
+
+**What changed.**
+
+- **`apps/api/views.py`.** The two lock helpers, each taking the request and reading through the
+  scoped helper, and `lock_document_now_or_none`. The four routes as above. Reprocess's checks move
+  into `_refusal`, called on the locked row. `action_item_or_404` gains `lock=True`, which only
+  the PATCH passes. D-143's three `except ...DoesNotExist` clauses, on the summary POST, the add and
+  reprocess, are removed: under the route's own lock, the domain function's lock is taken again by
+  the same transaction and cannot find the row gone; the security review confirmed that nothing
+  deletes these rows without taking their lock. The confirm route's D-143 guard is unchanged. The
+  docstrings and the FR-16 block comment say what each route now does.
+- **`apps/meetings/summaries.py`.** `edit_action_item` saves with `force_update=True`.
+  `request_summary` checks the transcript's length on the row it has locked, so for its callers
+  outside the route a too-short meeting deleted before its lock is `Meeting.DoesNotExist`, as any
+  other deleted meeting is, and never `TranscriptTooShort` from a row that has gone. FR-09's
+  ingestion checks the length itself before calling it, and is unaffected.
+- **`apps/ingestion/documents.py`, `apps/api/serializers.py`, `apps/api/tests/test_ingestion_in_flight.py`:**
+  docstrings only.
+- **`docs/api-contract.md`.** D-143's two clauses describing the windows now closed are withdrawn:
+  the action-items row's exception to "only an Administrator can meet" the owner 400, and the
+  summary POST's `200` race with its `status` bullet. The summary POST, the add, the PATCH and
+  reprocess rows each name their 404 for a source deleted after the lookup and before the route's
+  lock, and say that one deleted after the lock waits for the reply. The D-85 clause ("Every
+  refusal comes first") names reprocess's one exception, a busy row.
+- **`docs/decisions.md`.** This entry, and dated notes on D-143 and D-85.
+
+**What each route answers, window by window, after the change.** Each row's test runs from an
+Employee and from an Administrator session. Two rows' tests are pins rather than proof, as the
+notes beneath say.
+
+| Route | The source is deleted | Answer | Was | Test |
+|---|---|---|---|---|
+| PATCH an item | the meeting, before the lock | the lookup's 404 | the same (the item read came after the permission check) | `test_meeting_action_items.py`, `…item_of_a_meeting_deleted_before_its_lock…` |
+| PATCH an item | the item, before the lock | the lookup's 404, and the item stays gone | the same | the same file, `…item_deleted_before_the_lock…` (a pin: no break fails it) |
+| PATCH an item | the meeting, after the item's read and before the save | the deletion waits; the edit's 200 commits first, then the deletion takes the meeting and the item | an unhandled 500 (`IntegrityError`) | `test_action_item_edit_lock.py`, two connections |
+| PATCH an item | the item, by the item `DELETE` route, after the read and before the save | the delete waits; the edit's 200, then the `204`, and the item is gone | a 200 whose save re-created the item | the same file |
+| PATCH an item | not deleted; narrowed to Administrators before the lock | an Employee: the lookup's 404, the item unchanged; the Administrator: the 200 | the edit applied | `test_meeting_action_items.py`, `…edit_of_a_meeting_narrowed_out…` |
+| Add an item | before the lock, any body | the lookup's 404, no item written | with an `owner_id`, the 400 for an owner who cannot read the meeting | the same file, `…adding_to_a_meeting_deleted_before_its_lock…` |
+| Add an item | not deleted; narrowed to Administrators before the lock | an Employee: the lookup's 404, no item; the Administrator: the 201 | answered, and the item added | the same file, `…a_meeting_narrowed_out…` |
+| Start a summary | before the first lock | the lookup's 404, no run written or started | the same since D-143 | `test_meeting_summary.py`, `…deleted_before_its_lock…` |
+| Start a summary | a transcript under the minimum, before the first lock | the lookup's 404 | the 422, beside an empty state | the same file, `…too_short_meeting_deleted_before_its_lock…` |
+| Start a summary | between the run's commit and the reply's lock | the lookup's 404 | a 200 with `status` null, no summary and no items | the same file, `…deleted_after_its_run_is_requested…` (the deletion is placed at the end of the run's transaction, the nearest point one connection reaches) |
+| Start a summary | not deleted; narrowed to Administrators before the first lock | an Employee: the lookup's 404, no run; the Administrator: the 202 | the run requested | the same file, `…narrowed_out_of_the_callers_scope…` |
+| Reprocess | before the lock, the stored file still on disk, or gone | the lookup's 404, no slot asked for | the 404 since D-143 (on disk); the 422 for no stored original (gone) | `test_document_reprocess.py`, `…deleted_before_its_lock…` |
+| Reprocess | before the lock, read as Indexed by the lookup | the lookup's 404 | the 409 already indexed | the same file, `…indexed_document_deleted_before_its_lock…` |
+| Reprocess | before the lock, while the caller's slot is held, the row free | the lookup's 404, the slot left with its holder | the 429 in flight | the same file, `…while_the_callers_slot_is_held…` |
+| Reprocess | not deleted; made Indexed after the lookup | the 409, read from the locked row | a second reprocess of an indexed document | the same file, `…checks_read_the_row_under_its_lock…` |
+| Reprocess | not deleted; narrowed to Administrators before the lock | an Employee: the lookup's 404, no slot; the Administrator: the checks, here the 409 | answered from the lookup's copy | the same file, `…narrowed_out_of_the_callers_scope…` |
+| Reprocess | not deleted; the row held by another request, and the caller's slot held | the 429 at once, while the row is still held | (the first version of this change waited for the row, holding a thread) | `test_reprocess_busy_row.py`, two connections |
+| Reprocess | the row held by another request that then deletes the document; the caller's slot free | takes the slot, waits for the row, then the lookup's 404; the slot free again | (on `main`: the slot, then `reprocess_document`'s lock, then D-143's 404) | the same file |
+
+Two unit tests hold the domain functions: `edit_action_item` raises on a row that has gone and
+inserts nothing, and `request_summary` raises `Meeting.DoesNotExist` for a too-short meeting
+deleted before its lock.
+
+**Named and not fixed.**
+
+1. **The PATCH's meeting lock is what scope-checks the PATCH; the item's lock is what makes a
+   deletion wait.** `delete_meeting`'s cascade has to delete the item's row, and the item `DELETE`
+   route deletes it, so each waits on the item's lock with or without the meeting's. The meeting
+   lock reads through the caller's scope, which the item's lock does not, and while it is held
+   the meeting's visibility cannot change between the owner check and the save. Break C7, which
+   removes the meeting lock and keeps the item's, fails `test_an_edit_of_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed[employee]`.
+   Option A names the lock. Whether to keep it is Benjamin's to confirm.
+2. **Windows that stay as D-143 recorded them.** The classify route's 422 (D-139), decided before
+   any lock, and confirming a classification, where D-143's guard answers the 404 after the confirm
+   commits. The 403: on the three FR-16 routes the permission is checked after the scoped lookup,
+   as D-73 orders the two; reprocess checks it by its permission class, before the lookup, for
+   every id, so it never had D-143's 403 window; on all four it comes before the lock, which is
+   this change's choice, and it reads nothing of the source. The FR-10 tag routes' replies read after their write
+   commits (D-143 item 2). The deletes' 204 by design (item 4). `manage.py summarise_meetings`'
+   traceback (item 5), and the confirm route's read-not-probed 500 (item 6). Benjamin's answer was
+   about the windows of the routes D-143 fixed, as they were explained to him.
+3. **The read routes** (the summary's GET, a meeting's or document's detail) read without a lock.
+   A source deleted mid-read is answered from what is left. They are not write routes.
+4. **A visibility change mid-request fails closed on these four routes only.** Their lock reads
+   through the caller's scope. Every other route that writes after a scoped lookup answers a caller
+   narrowed out in between as it did before. The summary POST's second lock, for its reply, reads
+   through the scope too, so a meeting narrowed out after the run was requested is the 404 for
+   that caller while the run goes on.
+5. **Reprocess: an error that PostgreSQL raises at commit is now a 500, where `main` answered the
+   duplicate 409** (the security review's finding 4, read and not reproduced). `reprocess_document`'s
+   transaction is now a savepoint inside the route's. The content-hash clash still fails at once
+   and is still the 409. A foreign-key check deferred to commit, such as a run's tag link to a tag
+   `retire_tag` deleted meanwhile, now fails outside the `except IntegrityError` and is the generic
+   500; `retire_tag`'s docstring already accepts that rare loser. `main` answered it as a
+   duplicate, which it was not.
+6. **The PATCH now waits behind a Regenerate that is storing its summary** (finding 5).
+   `_store` holds the meeting's lock across the summary's embedding call, so the PATCH and the
+   summary POST's second lock queue behind it, as the add and the POST's first lock already did.
+7. **While another request holds a document's row, reprocess's 429 comes before its 404, 409 and
+   422** (the busy-row case above). With the caller's own slot held, it tells them one thing about
+   a document already in their scope: whether another request is working on it, since an Indexed
+   document is the 409 while its row is free and the 429 while it is busy. The security re-review
+   found that latency already reveals the same thing, on `main` and on every head of this branch,
+   and that nothing out of the caller's scope is reached. The contract's D-85 clause and D-85's
+   dated note name the order.
+8. **The branch's history is not one commit per finished change** (the requirements audit's
+   finding 9). `12996e1` made the PATCH's locks, but its PATCH tests also pass on `main`'s code:
+   the tests that fail without the locks came in `65bfa9b`, a separate `test(FR-16)` commit, and
+   `12996e1`'s first docstrings for those tests claimed the old code answered otherwise, which
+   `65bfa9b` withdrew. No test failed without the PATCH's meeting lock until `364d5c6`, which is
+   also where `c812d5b`'s scoped reads first got a PATCH and a summary test: break C7 failed
+   nothing on `65bfa9b`, `c812d5b` or `674dca5`. `12996e1` and `96ddda8` fail the D-53 scan, fixed
+   in `c812d5b`. `96ddda8` to
+   `c812d5b` carry the busy-row regression that `ff08375` fixes. They merge together, but with
+   merge commits they stay in `main`'s history, so a bisect or a cherry-pick of one of them meets
+   that state. The commits are not squashed, because this entry and the code cite their hashes.
+
+**Not covered.**
+
+- **Only the PATCH and reprocess's busy row have two-connection tests in the branch.** That a
+  deletion arriving after the lock waits for the reply rests, for the add and both of the summary
+  POST's locks, on reading alone: every deletion locks the row first, and a plain `DELETE` of a
+  locked row waits. The security review's probes measured a deletion waiting for reprocess's free
+  row and for the PATCH, and a deletion committed in the summary POST's gap between its two locks,
+  which is the 404; no probe tried the add with a deletion after its lock.
+- **The summary POST's run is not exercised against a deletion on a server's ordering.** In the
+  test, the commit callback runs after the deletion, as D-143's test said of its own.
+- **A run the server has no room for** (the "busy" queue) is not exercised with a deletion in the
+  branch's tests; the security review's probe saw its `202` with `Unavailable` and
+  `queued_for_retry` true, as the contract says.
+- **A narrowing at the summary POST's second lock has no branch test.** The branch's summary
+  narrowing test narrows before the first lock, so its 404 comes from that lock; the second lock
+  reads through the scope by the same helper, and only the security review's probe measured it,
+  narrowing between the two locks. No break unscopes the second lock alone.
+- **Two paths of reprocess's busy row have no branch test,** measured by the security review's
+  probes only: the busy path followed by a 409 or a 422, with the slot released, and an
+  `OperationalError` other than `55P03` from the `NOWAIT`, which is raised and answered 500.
+
+**The tests.** Twenty new or rewritten test functions, 42 cases. Each API case runs from an Employee and an Administrator session,
+through `session_client` or, in the two transactional files, a parameter over both roles. D-143's
+seven test functions on these three routes are rewritten. Four had wrapped a domain function
+(`request_summary` twice, `add_action_item`, `reprocess_document`), putting the deletion after
+what is now the route's lock, where on a server none can land; each now deletes after the
+permission check (or the reprocess lookup) and before the lock. One deleted after
+`request_summary` returned, and still does: it is the nearest point one connection reaches to the
+gap between the summary POST's two locks, and a deletion placed inside the reply's own transaction
+would be rolled back with its 404. Two already deleted before the lock and were rewritten because
+their answers changed, the add's owner 400 and reprocess's 422, both now the 404.
+
+**Deliberate breaks.** 22 breaks, each applied alone to a `git archive` copy of `ac518ae`: the 5 test files run whole, the file restored and checked by SHA-256, and the table below generated from the runs' junit files by script. Earlier runs of the list as it then stood, on `65bfa9b` (C1 to C17), `c812d5b` (C1 to C19), `674dca5` and `3f70fc7` (all 22), are kept in this session's scratch folder; the table is the final head's. The run on `3f70fc7`, before `main` was merged in, failed the same cases under every break.
+
+- **Breaks no test fails:** none.
+- **New test cases no break fails:** 5.
+  - The Administrator half of `test_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed`, `test_an_edit_of_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed`, `test_post_for_a_meeting_narrowed_out_of_the_callers_scope_before_its_lock_fails_closed`. Each is the mirror of an Employee case that the scope breaks fail: it passes under every break by design, and would fail only a route that refused everyone.
+  - `test_editing_an_item_deleted_before_the_lock_is_the_scoped_404_and_does_not_bring_it_back`, administrator and employee. It holds an answer the PATCH already gave, because the PATCH read the item after its permission check, and is kept as a pin on that 404 and on the item staying gone.
+- **C5 is the PATCH as it was before this change.** It fails `test_a_meeting_deleted_while_an_edit_holds_it_waits_and_the_item_is_not_recreated`, `test_an_edit_of_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed`, `test_an_item_deleted_while_an_edit_holds_it_waits_and_stays_deleted`: no single-connection test of a deletion, because a deletion before the lock got the same 404 before and after.
+
+The control run: 153 passed, 0 failed, 0 errors, over the 5 files.
+
+| Test | Fails under |
+|---|---|
+| `test_action_item_edit_lock.py` › `test_a_meeting_deleted_while_an_edit_holds_it_waits_and_the_item_is_not_recreated`, both roles | C5 |
+| `test_action_item_edit_lock.py` › `test_an_item_deleted_while_an_edit_holds_it_waits_and_stays_deleted`, both roles | C5, C6 |
+| `test_document_reprocess.py` › `test_a_document_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed[administrator]` | C16 |
+| `test_document_reprocess.py` › `test_a_document_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed[employee]` | C3, C4, C14, C16, C19 |
+| `test_document_reprocess.py` › `test_reprocessing_a_document_deleted_before_its_lock_is_the_scoped_404_and_takes_no_slot[administrator-file_gone]` | C3, C4, C14, C16 |
+| `test_document_reprocess.py` › `test_reprocessing_a_document_deleted_before_its_lock_is_the_scoped_404_and_takes_no_slot[administrator-file_still_on_disk]` | C3, C4, C16 |
+| `test_document_reprocess.py` › `test_reprocessing_a_document_deleted_before_its_lock_is_the_scoped_404_and_takes_no_slot[employee-file_gone]` | C3, C4, C14, C16 |
+| `test_document_reprocess.py` › `test_reprocessing_a_document_deleted_before_its_lock_is_the_scoped_404_and_takes_no_slot[employee-file_still_on_disk]` | C3, C4, C16 |
+| `test_document_reprocess.py` › `test_reprocessing_a_document_deleted_before_its_lock_while_the_callers_slot_is_held_is_the_404`, both roles | C3, C4, C16 |
+| `test_document_reprocess.py` › `test_reprocessing_an_indexed_document_deleted_before_its_lock_is_the_scoped_404`, both roles | C3, C4, C14 |
+| `test_document_reprocess.py` › `test_the_checks_read_the_row_under_its_lock_not_the_lookups_copy`, both roles | C15, C16, C17 |
+| `test_meeting_action_items.py` › `test_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed[administrator]` | NONE |
+| `test_meeting_action_items.py` › `test_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed[employee]` | C1, C2, C18 |
+| `test_meeting_action_items.py` › `test_adding_to_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing[administrator-no_owner]` | C1, C2 |
+| `test_meeting_action_items.py` › `test_adding_to_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing[administrator-with_owner]` | C1, C2, C10 |
+| `test_meeting_action_items.py` › `test_adding_to_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing[employee-no_owner]` | C1, C2 |
+| `test_meeting_action_items.py` › `test_adding_to_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing[employee-with_owner]` | C1, C2, C10 |
+| `test_meeting_action_items.py` › `test_an_edit_never_inserts_an_item_whose_row_has_gone` | C9 |
+| `test_meeting_action_items.py` › `test_an_edit_of_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed[administrator]` | NONE |
+| `test_meeting_action_items.py` › `test_an_edit_of_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed[employee]` | C1, C2, C5, C7, C18 |
+| `test_meeting_action_items.py` › `test_editing_an_item_deleted_before_the_lock_is_the_scoped_404_and_does_not_bring_it_back`, both roles | NONE |
+| `test_meeting_action_items.py` › `test_editing_an_item_of_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing`, both roles | C1, C2, C8 |
+| `test_meeting_summary.py` › `test_post_for_a_meeting_deleted_after_its_run_is_requested_is_the_scoped_404`, both roles | C1, C2, C11 |
+| `test_meeting_summary.py` › `test_post_for_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_starts_nothing`, both roles | C1, C2 |
+| `test_meeting_summary.py` › `test_post_for_a_meeting_narrowed_out_of_the_callers_scope_before_its_lock_fails_closed[administrator]` | NONE |
+| `test_meeting_summary.py` › `test_post_for_a_meeting_narrowed_out_of_the_callers_scope_before_its_lock_fails_closed[employee]` | C1, C2, C18 |
+| `test_meeting_summary.py` › `test_post_for_a_too_short_meeting_deleted_before_its_lock_is_the_scoped_404`, both roles | C1, C2, C12 |
+| `test_meeting_summary.py` › `test_request_summary_decides_too_short_under_its_lock` | C13 |
+| `test_reprocess_busy_row.py` › `test_a_reprocess_of_a_busy_document_takes_the_slot_then_waits_and_answers_what_it_finds`, both roles | C3, C4, C14, C16, C20, C21, C22 |
+| `test_reprocess_busy_row.py` › `test_a_second_reprocess_of_a_busy_document_is_the_429_at_once`, both roles | C14, C20, C21, C22 |
+
+The breaks, each applied alone, run, and reverted, with the touched file checked by SHA-256:
+
+- **C1** (`apps/api/views.py`): lock_meeting_or_404 locks with get(), so a meeting deleted before the lock raises DoesNotExist, unhandled. 15 failed, 138 passed.
+- **C2** (`apps/api/views.py`): lock_meeting_or_404's 404 carries DRF's generic body, not the scoped lookup's. 15 failed, 138 passed.
+- **C3** (`apps/api/views.py`): lock_document_or_404 locks with get(), so a document deleted before the lock raises DoesNotExist, unhandled. 11 failed, 142 passed.
+- **C4** (`apps/api/views.py`): lock_document_or_404's 404 carries DRF's generic body, not the scoped lookup's. 11 failed, 142 passed.
+- **C5** (`apps/api/views.py`): The PATCH as before D-145: no meeting lock and no item lock, the item read plainly. 5 failed, 148 passed.
+- **C6** (`apps/api/views.py`): The PATCH keeps the meeting lock but reads the item without locking its row. 2 failed, 151 passed.
+- **C7** (`apps/api/views.py`): The PATCH keeps the item lock but takes no meeting lock. 1 failed, 152 passed.
+- **C8** (`apps/api/views.py`): The PATCH validates the body, the owner's scope included, before the lock. 2 failed, 151 passed.
+- **C9** (`apps/meetings/summaries.py`): edit_action_item saves with a plain save(), which inserts when the row has gone. 1 failed, 152 passed.
+- **C10** (`apps/api/views.py`): The add validates the body, the owner's scope included, before the lock. 2 failed, 151 passed.
+- **C11** (`apps/api/views.py`): The summary POST reads its reply with no lock, as before D-145. 2 failed, 151 passed.
+- **C12** (`apps/api/views.py`): The summary POST decides the too-short 422 from the lookup's copy, before the lock. 2 failed, 151 passed.
+- **C13** (`apps/meetings/summaries.py`): request_summary checks the transcript's length before its lock, on the caller's copy. 1 failed, 152 passed.
+- **C14** (`apps/api/views.py`): Reprocess runs its 409 and 422 checks before the lock, on the lookup's copy, as before D-145. 9 failed, 144 passed.
+- **C15** (`apps/api/views.py`): Reprocess takes the lock but runs its checks on the lookup's copy, not the locked row. 2 failed, 151 passed.
+- **C16** (`apps/api/views.py`): Reprocess asks for the slot before the lock and the checks, whether or not the row is busy. 12 failed, 141 passed.
+- **C17** (`apps/api/views.py`): lock_document_or_404 returns the caller's copy instead of the row it locked. 2 failed, 151 passed.
+- **C18** (`apps/api/views.py`): lock_meeting_or_404 reads the row through the model's manager, not the caller's scope. 3 failed, 150 passed.
+- **C19** (`apps/api/views.py`): lock_document_or_404 reads the row through the model's manager, not the caller's scope. 1 failed, 152 passed.
+- **C20** (`apps/api/views.py`): Reprocess waits for the row lock first, as c812d5b did, whether or not the row is busy. 4 failed, 149 passed.
+- **C21** (`apps/api/views.py`): On a busy row, reprocess waits for the lock before it asks for the slot. 4 failed, 149 passed.
+- **C22** (`apps/api/views.py`): lock_document_now_or_none does not recognise PostgreSQL's lock-not-available error, so a busy row raises it, unhandled. 4 failed, 149 passed.
+
+Tests that are not new and that a break also failed:
+
+- None.
+
+**The suites, on `ac518ae`.**
+
+- `pytest`, the whole suite: 6220 passed in 1262.72s (0:21:02), exit 0. Dual-role coverage: 54/54 protected endpoints exercised from both Employee and Administrator sessions (100.0%).
+- `npm test` in `frontend/`, on `3f70fc7`: 1265 passed in 67 files, exit 0; `npm run lint` and `npm run build`, exit 0. No front-end file differs from `main`.
+- `makemigrations --check --dry-run` on `ac518ae`: "No changes detected", exit 0, by this session
+  (its log is kept with the runs) and by the re-audit. No model changes.
+- **Earlier full runs.** On `65bfa9b`: 1 failed, 6137 passed in 1435.00s (0:23:55); the one failure was D-53's structural test, which `c812d5b` answers. On `674dca5`: 6146 passed in 1342.90s (0:22:22). On `3f70fc7`, the branch's last commit before `main` was merged in: 6150 passed in 2325.57s (0:38:45).
+
+**The security review (30 November 2026).** `security-reviewer`, on Opus 5.5 at max effort,
+read-only, reviewed `65bfa9b` and, when it was asked mid-review, `c812d5b`; then it re-reviewed
+`674dca5`. Both reports are kept whole outside the repository, in the session group's notes folder,
+as `d145-security-review-65bfa9b-c812d5b-verbatim.md` and
+`d145-security-rereview-674dca5-verbatim.md`, saved by script straight from the agent's transcript.
+Their line numbers are those heads'.
+
+- The first report's verdict, quoted by script: 
+
+> **Verdict: FAIL**
+
+- The re-review's verdict, quoted by script: 
+
+> **Verdict: PASS WITH NOTES**
+
+
+| | Finding (first report) | What was done |
+|---|---|---|
+| 1 | Reprocess locked the row before the D-85 slot, so concurrent reprocesses of one document each held a server thread where `main` answered the second one 429 (measured on two connections, both roles) | Benjamin chose "Keep D-85's order"; `ff08375`. The re-review measured it closed from both roles: the same user's further reprocesses got the 429 in 0.03–0.06 s, and another user waits with one thread, `main`'s bound |
+| 2 | The D-53 scan failed at `65bfa9b` on the two lock helpers' manager reads (no exploitable leak: both were only called on a row the scoped lookup had admitted) | `c812d5b`, found by the full suite at the same time; the review verified the scoped SQL and the narrowed-before-lock 404s |
+| 3 | The contract and the docstrings promised the 404 for any deletion after the lookup; one after the lock waits | `674dca5`; the re-review found it resolved as worded |
+| 4 | Reprocess: a commit-time database error is now a 500 rather than the duplicate 409 | Recorded: "Named and not fixed", item 5 |
+| 5 | The PATCH waits behind a Regenerate's store | Recorded: item 6 |
+| 6 | The serializer's docstring overstated what the owner check reads | `674dca5`; resolved |
+
+- **What both reports found sound.** Every new 404, for a deletion or a narrowing before the lock,
+  matched an unknown and an out-of-scope id's in status, body, headers, throttle count and log
+  record, measured from both roles; the lock order has no cycle; the PATCH's
+  `FOR UPDATE OF "action_items"` works with its outer join; the removed catch clauses cannot be
+  reached. The re-review found the `NOWAIT` savepoint sound, a non-`55P03` error a plain 500 with
+  nothing written and no slot taken, the busy path's 404 identical to the lookup's, its 429 telling
+  a caller nothing beyond what latency already does, and the slot released on every path.
+- **Its notes, not defects.** The two busy-row paths with no branch test ("Not covered"). A
+  `lock_timeout`, were one ever configured, also raises `55P03`, which would send a timed-out
+  `NOWAIT` down the waiting path, harmlessly. The `55P03` is not logged.
+- **What it did not check.** The full suite at any head; Waitress itself (its probes ran Django's
+  test client in threads); real pipeline durations; the front end and the deployed configuration.
+  Its probes are in this session's scratch folder, not in the repository.
+- **One correction to both reports.** Each named the worktree's uncommitted `docs/decisions.md`
+  change as another session's. It was this session's dated note on D-143.
+
+**The requirements audit of `674dca5` (30 November 2026).** `requirements-auditor`, on Opus 5.5 at
+max effort, read-only, read the branch, this entry's draft and the contract as they then stood,
+while the security re-review ran. Its report is kept whole in the notes folder as
+`d145-requirements-audit-674dca5-verbatim.md`, saved by script from the agent's transcript; its
+line numbers for this entry are that draft's.
+
+- Its heading and verdict, quoted by script, the heading set in bold: 
+
+> **Audit: D-145**
+>
+> **Verdict: INCOMPLETE**
+
+- It found that the code does what each of Benjamin's four answers asked, and that every new 404 is
+  the scoped lookup's own status and body. The verdict rested on the record: the draft and four code
+  comments did not yet say what was true.
+
+| | Finding | What was done |
+|---|---|---|
+| 1 | The draft said the FR-11 branch had no pull request; PR #131 opened that day | "The number" names PR #131; the number was checked again before the push |
+| 2 | "Nothing in this change undoes" D-143's reprocess fix, though its catch clause is removed and its tests rewritten | Item 3 of "What prompted it" says what is kept: the behaviour |
+| 3 | The Supersedes line, the title and the D-143 note said item 1 is closed; the classify 422, the 403 and the busy-row 429 stay. The note's "their tests delete before the new lock" was not true of the summary reply's test | All three narrowed; "Named and not fixed", items 2 and 7 |
+| 4 | "Reprocess is FR-08's, in a commit of its own": several commits change it, some labelled FR-16 | "The branch" lists them. The audit named `674dca5` as one, but `674dca5` never touched reprocess; `3f70fc7`, which came after the audit, does, as the re-audit found |
+| 5 | C7's "all 141 pass" was a stale count | The break section takes every number from the final run |
+| 6 | "Not covered" credited the security probes with a waiting deletion on each route; they measured it for reprocess and the PATCH only | Reworded |
+| 7 | No branch test of a narrowing on the PATCH or the summary POST; C7 removes the PATCH's scope check and failed nothing | Two mirror tests (`364d5c6`); see the breaks |
+| 8 | "Their deletions had been placed inside the domain functions" was true of four of D-143's seven tests | "The tests" says what each was |
+| 9 | The PATCH's locks and the tests that fail without them are in separate commits, and two commits fail the D-53 scan | Recorded: item 8 |
+| 10 | Three code comments said every item write takes the meeting lock, or that the run's reply is read under the first lock | `3f70fc7` |
+| 11 | D-85's text and `test_ingestion_in_flight.py` still stated the slot order without its exception | A dated note on D-85, and the test's docstrings (`3f70fc7`) |
+| 12 | The meeting lock's third reason repeated wording the security review had withdrawn | Item 1 says what the lock does |
+| 13 | Benjamin's fourth answer was not quoted, one declined option was missing, and "everywhere" overstated | "What prompted it" quotes it and names all three options |
+| 14 | "Settled" left out what he still has to confirm | The Status names the three things |
+| 15 | Nits: the list of what holds a document's row read as the whole list; the renumbering also changed the commit messages; two rows of the window table are not proof | All three said |
+
+**The focused re-audit of `ac518ae` (30 November 2026).** The same agent, after the fixes above and
+the merge of `main`. Its report is kept whole in the notes folder as
+`d145-requirements-reaudit-ac518ae-verbatim.md`, saved by script from the agent's transcript; its
+line numbers for this entry are those of the uncommitted file it read.
+
+- Its heading and verdict, quoted by script, the heading set in bold:
+
+> **Re-audit: D-145**
+>
+> **Verdict: INCOMPLETE**
+
+- It found the code, the tests, every number in this entry against the run files, and the number
+  reservation sound, with 383 tests of its own passing on `ac518ae`; findings 1, 2, 3, 5, 6, 8 and
+  12 to 15 resolved. Its verdict rested on eight text points, all acted on before the commit.
+
+| | Point | What was done |
+|---|---|---|
+| 1 | "The branch" named `674dca5` as the FR-16 commit touching reprocess, copying the first audit's error; it was `3f70fc7` | Corrected there and in the audit table's row 4 |
+| 2 | Item 7 said the busy-row 429 says nothing of the document; the security re-review says what it tells | Item 7 now says it |
+| 3 | A narrowing at the summary POST's second lock has no branch test | Added to "Not covered" |
+| 4 | "Earlier runs of the same list" overstated (`65bfa9b` ran 17 breaks, `c812d5b` 19), and no correction of the descriptions was visible in the run records | Reworded; the clause about corrected descriptions is gone |
+| 5 | Item 2 put the permission before the lock "as invariant 4 orders it"; invariant 4 orders nothing against a lock | It is D-73's order against the lookup on the three FR-16 routes (reprocess checks it by class, before the lookup), and this change's choice against the lock |
+| 6 | Item 8 left out `364d5c6`, the first commit with a test that fails without the PATCH's meeting lock | Added |
+| 7 | `lock_meeting_or_404`'s docstring said every other writer of a meeting's summary takes the meeting's lock; some steps change only a run's row | The docstring names them: `run_summary`'s start, `retry_summary`'s claim, and `_fail` with its callers |
+| 8 | D-85's dated note ran into the next blockquote | Separated |
+
+- **Integration notes, not defects.** PR #133, open since the evening of 30 November, appends to
+  the end of D-144, where this entry is appended, so whichever merges second meets a conflict in
+  `docs/decisions.md`. "No file is changed by both branches" held at the merge only, and now says
+  so. The re-audit ran `makemigrations` on `ac518ae` ("No changes detected"), and saw that the
+  front end's logs record the counts but not the exit codes. The run's own output gives them
+  (`npm test`, `npm run lint` and `npm run build`, each exit 0), and is now kept with the runs.
+
+**Two final checks (30 November 2026).** The same agent, narrowly, on the fixes to the re-audit's
+points. Both reports are kept whole in the notes folder, as
+`d145-requirements-final-check-1-verbatim.md` and `d145-requirements-final-check-2-verbatim.md`.
+
+- The first, quoted by script, the heading set in bold:
+
+> **Final check: D-145**
+>
+> **Verdict: INCOMPLETE**
+
+  Six of the eight points were fixed as meant. Two sentences still misstated the code, both from
+  the re-audit's own wording: item 2 said the permission is checked after the scoped lookup on all
+  four routes, where reprocess checks it by its permission class, before the lookup, for every id;
+  and `lock_meeting_or_404`'s docstring left `run_summary`'s start out of the steps that lock only a
+  run's row, and named `retry_summary` as a whole, though it goes on to `_store`. Both were replaced
+  with the check's own proposed wording. It also found no record of a `makemigrations` run on
+  `65bfa9b` or of the front end's exit codes; the line now names `ac518ae`, whose log is kept with
+  the runs, and the front end's output is kept beside it.
+- The second, quoted by script, the heading set in bold:
+
+> **Final check 2: D-145**
+>
+> **Verdict: COMPLETE**

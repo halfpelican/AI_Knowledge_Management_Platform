@@ -2104,10 +2104,12 @@ def lock_meeting_or_404(request, meeting):
     """The meeting's row, locked until the caller's transaction ends; the lookup's 404 if gone.
 
     ``lock_document_or_404``'s twin (D-145), read through ``scoped_meetings`` for the same reason
-    (D-53). ``delete_meeting`` locks the same row first, and so do the other writers of a
-    meeting's summary and action items (``request_summary``, ``add_action_item`` and a run's
-    ``_store``), so under this lock the meeting stands still, and so does every write to its items
-    but the item DELETE's, which takes only the item's row; the PATCH locks that row too.
+    (D-53). ``delete_meeting`` locks the same row first, and so do ``request_summary``,
+    ``add_action_item`` and a run's ``_store``, which writes its summary and action items. So under
+    this lock the meeting stands still, and so does every write to its items but the item
+    DELETE's, which takes only the item's row; the PATCH locks that row too. The steps that change
+    only a run's own row (``run_summary``'s start, ``retry_summary``'s claim, and ``_fail`` with the
+    callers that go through it) lock that row alone.
     """
     locked = (
         scoped_meetings(role_name=permission_scope(request.user))
