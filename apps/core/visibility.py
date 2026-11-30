@@ -86,7 +86,9 @@ expression update (``F()``, ``Func``, ``Value``)             yes — and it stam
 ``update_or_create()``                                       yes
 ``bulk_create(update_conflicts=True, update_fields=[...])``  **yes, since 30 November 2026 — see below**
 ``_base_manager``: ``update()``, upsert, ``bulk_update()``   no — see the last paragraph
+any other queryset, e.g. ``QuerySet(model=Document)``        no — see the last paragraph
 deserialization's raw save (``loaddata``)                    no — see the last paragraph
+a direct ``save_base()`` call                                no — see the last paragraph
 a ``RunPython`` data migration's historical model            no — see the last paragraph
 a direct write to ``ContentChunk.visible_to_roles``          no — see the last paragraph
 raw SQL, ``psql``                                            no
@@ -121,7 +123,7 @@ which never touches ``save()`` and is not routed through ``update()``, so an ups
 column left the chunks carrying the old scope. Nothing in this repository upserted a source,
 and the hole was closed before anything did, by ``VisibilityCascadeQuerySet.bulk_create``. An
 upsert reaches it through ``objects``, through a related manager and through ``abulk_create``,
-but not through ``_base_manager`` (below). The pinning test,
+but not through ``_base_manager`` or a queryset built by hand (below). The pinning test,
 ``test_bulk_create_upsert_is_a_known_hole_and_does_not_cascade``, failed against the fix as it
 was written to, and was replaced: the write-path matrix now carries the upsert for both
 sources. One point is easy to get wrong, and was measured rather than assumed: the rows to
@@ -138,19 +140,30 @@ fix's review the same day found three more ways to get it wrong, all closed:
 - A ``unique_fields`` value the database stores differently from how it was sent, such as a
   varchar padded with spaces past its length. The read-back then cannot find that row.
 
-That last case, and any like it, now fails closed. The override counts the rows it reads back
-against the rows it wrote, and if any are missing it raises ``UpsertCascadeError``, so the
-upsert rolls back.
+That last case now fails closed, as does any upsert whose read-back comes up short. The
+override counts the rows it reads back against the rows it wrote, and if any are missing it
+raises ``UpsertCascadeError``, so the upsert rolls back. A later review, D-144's fourth round,
+found that the count could be fooled, and both ways are closed:
 
-**What is not covered, measured on 30 November 2026 for D-144's review.** Five routes write a
+- Counted as Python compares values, 1 and True were one row while the upsert narrowed two,
+  so one was left with wide chunks. A UUID and its string were two rows, so a correct upsert
+  was refused. Rows are now counted by their values as sent to the database.
+- An object with a NULL key is matched only while those columns are NULL, so under a future
+  NULLS NOT DISTINCT constraint it is refused rather than missed.
+
+**What is not covered, measured on 30 November 2026 for D-144's reviews.** Seven routes write a
 source's ``visible_to_roles``, or a chunk's, without the cascade. The table names each:
 
 - ``_base_manager``. Django builds a model's base manager as a plain ``Manager`` unless
   ``Meta.base_manager_name`` names another, so ``Document._base_manager`` and
   ``Meeting._base_manager`` run a plain ``QuerySet``. Their ``update()``, upsert and
   ``bulk_update()`` reach none of the overrides here.
+- Any other queryset that is not a ``VisibilityCascadeQuerySet``, such as one built by hand
+  with ``models.QuerySet(model=Document)``. Its ``update()`` and upsert are Django's own, and
+  ``Meta.base_manager_name = "objects"`` would close the route above but not this one.
 - Deserialization, which is how ``loaddata`` writes. ``DeserializedObject.save()`` calls
   ``Model.save_base(raw=True)`` directly, so the mixin's ``save()`` never runs.
+- A direct ``save_base()`` call, which skips the mixin's ``save()`` in the same way.
 - A historical model in a ``RunPython`` data migration. It is built from migration state,
   which records neither the mixin nor this manager.
 - A direct ORM write to ``ContentChunk.visible_to_roles``. That changes the chunk side, which
@@ -158,7 +171,7 @@ source's ``visible_to_roles``, or a chunk's, without the cascade. The table name
   disagreement this way.
 - Raw SQL and a ``psql`` session, which are outside the ORM entirely.
 
-Closing the first three is a decision for the project lead, not taken here. ``manage.py
+Closing any of the first five is a decision for the project lead, not taken here. ``manage.py
 reindex`` re-derives the stamp from the source as it rebuilds each chunk, so it is correct by
 a different route. The remedy for a known disagreement is ``restamp_chunks`` below, called
 directly.
@@ -248,8 +261,10 @@ class UpsertCascadeError(RuntimeError):
     chunks. It subclasses ``RuntimeError``, not a database error, on purpose. This project
     turns ``IntegrityError`` into a 409 duplicate or a name clash (``apps/api/views.py``,
     ``apps/documents/taxonomy.py``), and a startup check treats ``DatabaseError`` as the
-    database being unavailable. A refused cascade is none of those. Nothing here catches
-    ``RuntimeError`` by name, so this reaches the caller as what it is.
+    database being unavailable. A refused cascade is none of those. The one handler in
+    ``apps/`` that names ``RuntimeError`` (``apps/ingestion/audio.py``) wraps WAV header
+    decoding, which never runs an upsert, so this reaches the caller as what it is. A handler
+    that catches every ``Exception`` would catch it whatever its base.
     """
 
 
@@ -270,6 +285,14 @@ class VisibilityCascadeQuerySet(models.QuerySet):
     ``Func`` appending a role — cascades the value the database actually stored instead of
     an object this method would have to interpret. Grouping by the stored array means one
     statement per distinct scope, which is one statement in every real case.
+
+    **The UPDATE is held to the keys just read, still under the queryset's own filter.** The
+    read and the UPDATE are two statements, and under READ COMMITTED another connection can
+    commit a row into the filter between them. An UPDATE on the filter alone then updated that
+    row, which was never read, so its chunks kept the old scope. This was measured with two
+    connections in D-144's fourth round and dated from D-47's override. Held to the keys read,
+    a row that enters the filter late is not updated at all, and the count returned does not
+    include it. A row that leaves the filter in between is not updated either, as before.
     """
 
     def update(self, **kwargs):
@@ -278,7 +301,8 @@ class VisibilityCascadeQuerySet(models.QuerySet):
         source_type = self.model.visibility_source_type
         with transaction.atomic():
             identifiers = list(self.values_list("pk", flat=True))
-            updated = super().update(**kwargs)
+            # D-144: only the rows read above, and only if they still match the filter.
+            updated = models.QuerySet.update(self.filter(pk__in=identifiers), **kwargs)
             stored = (
                 self.model._default_manager.filter(pk__in=identifiers)
                 .values_list("pk", VISIBILITY_FIELD)
@@ -301,11 +325,12 @@ class VisibilityCascadeQuerySet(models.QuerySet):
         no ``save()``, no signal, and not routed through ``update()``. It reaches this method
         through ``objects``, through a related manager, which Django builds from the default
         manager, and through ``abulk_create``, which Django implements as
-        ``sync_to_async(self.bulk_create)``. It does not reach it through ``_base_manager``
-        (the module docstring's last paragraph). ``update_fields`` and ``unique_fields`` are
-        read once into lists and forwarded as lists, because Django iterates both and so does
-        this method, and an iterator would reach the second reader empty. Every other argument
-        is forwarded as given, and Django's return value is returned. The cascade runs only
+        ``sync_to_async(self.bulk_create)``. It does not reach it through ``_base_manager``,
+        or through any queryset that is not this class (the module docstring's last
+        paragraph). ``update_fields`` and ``unique_fields`` are read once into lists and
+        forwarded as lists, because Django iterates both and so does this method, and an
+        iterator would reach the second reader empty. Every other argument is forwarded as
+        given, and Django's return value is returned. The cascade runs only
         when ``update_conflicts`` is set and ``update_fields`` names the column, mirroring what
         the write wrote as ``save(update_fields=...)`` does: a plain insert creates rows, and
         ``ignore_conflicts`` writes nothing over a row that exists, so neither changes the
@@ -322,13 +347,21 @@ class VisibilityCascadeQuerySet(models.QuerySet):
         Postgres stores a varchar value padded with spaces past its length without the
         padding, so the value as sent no longer finds its row. Fewer rows read back than rows
         written raises ``UpsertCascadeError`` inside the ``atomic()``, and the INSERT rolls
-        back instead of leaving a source narrowed and its chunks wide. Each row is counted once:
-        with ``batch_size``, two objects can name the same row from separate statements, which
-        one statement would refuse. An object with a NULL among its values was inserted under
-        its own pk, because NULL never conflicts, and is matched by that pk. A non-empty batch
-        always has ``unique_fields``: on Postgres Django refuses ``update_conflicts`` without
-        it, before any SQL runs. An empty batch returns before anything is read, as Django's
-        own does.
+        back instead of leaving a source narrowed and its chunks wide. Each row is counted once,
+        by its values as they are sent to the database (each field's ``get_prep_value``), not
+        as Python compares them:
+
+        - With ``batch_size``, two objects can name the same row from separate statements,
+          which one statement would refuse.
+        - A UUID and its string, or 7 and "7" in a varchar column, name one row.
+        - 1, True and 1.0, equal in Python, are three varchar values and so three rows.
+
+        An object with a NULL among its values was inserted under its own pk, because NULL
+        never conflicts under a plain unique constraint, so it is matched by that pk with those
+        columns still NULL. Under a NULLS NOT DISTINCT constraint it would have updated another
+        row; nothing then matches, and the upsert is refused. A non-empty batch always has
+        ``unique_fields``: on Postgres Django refuses ``update_conflicts`` without it, before
+        any SQL runs. An empty batch returns before anything is read, as Django's own does.
 
         The stored scope is then read back and grouped as ``update()`` does, inside the same
         ``atomic()`` as the INSERT, so a failed re-stamp takes the upsert with it. Each of
@@ -352,20 +385,30 @@ class VisibilityCascadeQuerySet(models.QuerySet):
             created = super().bulk_create(objs, **options)
             if not created:
                 return created
-            keys = [
-                meta.get_field(meta.pk.name if name == "pk" else name).attname
-                for name in unique_fields
+            fields = [
+                meta.get_field(meta.pk.name if name == "pk" else name) for name in unique_fields
             ]
-            terms = {}  # one per row written, keyed by value so a row named twice counts once
+            terms = {}  # one per row written, so a row named twice counts once
             for obj in created:
-                values = {key: getattr(obj, key) for key in keys}
-                if any(value is None for value in values.values()):
-                    # NULL never conflicts under a plain unique constraint, and neither source
-                    # declares NULLS NOT DISTINCT, so this object was inserted under its own pk.
-                    # Matching ``content_hash=None`` would mean IS NULL: every hashless row.
-                    terms[("pk", obj.pk)] = models.Q(pk=obj.pk)
+                values = {field.attname: getattr(obj, field.attname) for field in fields}
+                nulls = [name for name, value in values.items() if value is None]
+                if nulls:
+                    # NULL never conflicts under a plain unique constraint, so this object was
+                    # inserted under its own pk with those columns NULL; ``content_hash=None``
+                    # alone would mean IS NULL, every hashless row. Under NULLS NOT DISTINCT it
+                    # would have updated another row, and this term then finds nothing (D-144).
+                    terms[("pk", obj.pk)] = models.Q(
+                        pk=obj.pk, **{f"{name}__isnull": True for name in nulls}
+                    )
                 else:
-                    terms[tuple(values.items())] = models.Q(**values)
+                    # Keyed by the value as sent to the database, not as Python compares it:
+                    # 1, True and 1.0 are one dict key but three varchar values, and a UUID and
+                    # its string are two keys but one uuid (D-144).
+                    key = tuple(
+                        (field.attname, field.get_prep_value(values[field.attname]))
+                        for field in fields
+                    )
+                    terms[key] = models.Q(**values)
             written = models.Q(pk__in=[])  # matches nothing until a term is added
             for term in terms.values():
                 written |= term

@@ -25,11 +25,13 @@ never wrong.
 """
 
 import re
+import threading
+from decimal import Decimal
 
 import pytest
 from asgiref.sync import async_to_sync
 from django.conf import settings
-from django.db import connection, transaction
+from django.db import connection, models, transaction
 from django.test.utils import CaptureQueriesContext
 from django.utils.deprecation import RemovedInDjango60Warning
 
@@ -598,7 +600,9 @@ COVERED_ROWS = (
 )
 UNCOVERED_ROWS = (
     "``_base_manager``: ``update()``, upsert, ``bulk_update()``",
+    "any other queryset, e.g. ``QuerySet(model=Document)``",
     "deserialization's raw save (``loaddata``)",
+    "a direct ``save_base()`` call",
     "a ``RunPython`` data migration's historical model",
     "a direct write to ``ContentChunk.visible_to_roles``",
     "raw SQL, ``psql``",
@@ -1120,3 +1124,203 @@ def test_too_many_positional_save_arguments_raise_and_write_nothing(source):
 
     assert type(source).objects.get(pk=source.pk).visible_to_roles == BOTH_ROLES
     assert stamps_of(source) == [BOTH_ROLES, BOTH_ROLES]
+
+
+# --- D-144's fourth round: the count check's keys, a NULLS NOT DISTINCT arbiter, update()'s race
+#
+# The re-review of the third round found two ways to fool the upsert's count check. Its keys
+# were Python values, so values Python calls equal collapsed into one, and values Python tells
+# apart, though the database does not, stayed two. A NULL key's term could find a row the upsert
+# never wrote. It also found a race in update(), pre-existing since D-47.
+
+
+def another_instance_of(source, **changes):
+    """A second in-memory instance of the source's row, with ``changes`` applied."""
+    values = {
+        field.attname: getattr(source, field.attname) for field in source._meta.concrete_fields
+    }
+    values.update(changes)
+    return type(source)(**values)
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [(1, True), (1, 1.0), (Decimal("1.0"), Decimal("1.00"))],
+    ids=["1 and True", "1 and 1.0", "Decimal 1.0 and 1.00"],
+)
+def test_keys_python_calls_equal_but_the_database_stores_apart_count_as_two_rows(
+    employee, pair
+):
+    """1 and True are equal in Python and hash alike, so as raw values they were one key.
+
+    The upsert narrowed both stored rows, the one term found one of them, the count passed,
+    and the other was left narrowed with wide chunks. Sent to a varchar column they are '1' and
+    'True': two values, two rows, two terms. The same holds for 1 and 1.0, and for two Decimals
+    that differ only in their exponent.
+    """
+    first, second = [
+        make_document(employee, roles=BOTH_ROLES, content_hash=str(value)) for value in pair
+    ]
+    incoming = [
+        Document(
+            title=f"Uploaded again under {value!r}",
+            file_type="pdf",
+            uploaded_by=employee,
+            content_hash=value,
+            visible_to_roles=roles,
+        )
+        for value, roles in zip(pair, (ADMINISTRATOR_ONLY, EMPLOYEE_ONLY))
+    ]
+
+    Document.objects.bulk_create(
+        incoming,
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["content_hash"],
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(first) == ADMINISTRATOR_ONLY
+    assert assert_every_chunk_carries_its_sources_scope(second) == EMPLOYEE_ONLY
+
+
+def test_one_row_named_by_its_uuid_and_by_its_string_counts_as_one(source):
+    """A UUID and its string are two Python keys but one uuid. With ``batch_size=1`` both
+    objects are written, the second over the first; one statement would refuse them. Counted
+    by raw value that was two rows written and one read back, so a correct upsert was refused.
+    """
+    by_uuid = another_instance_of(source, visible_to_roles=ADMINISTRATOR_ONLY)
+    by_string = another_instance_of(source, id=str(source.pk), visible_to_roles=EMPLOYEE_ONLY)
+
+    type(source).objects.bulk_create(
+        [by_uuid, by_string],
+        batch_size=1,
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["pk"],
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(source) == EMPLOYEE_ONLY
+
+
+def test_one_row_named_by_7_and_by_its_text_counts_as_one(employee):
+    """The varchar case of the same: 7 and "7" are two Python keys but one varchar value."""
+    stored = make_document(employee, roles=BOTH_ROLES, content_hash="7")
+    incoming = [
+        Document(
+            title=f"Uploaded again under {value!r}",
+            file_type="pdf",
+            uploaded_by=employee,
+            content_hash=value,
+            visible_to_roles=roles,
+        )
+        for value, roles in ((7, ADMINISTRATOR_ONLY), ("7", EMPLOYEE_ONLY))
+    ]
+
+    Document.objects.bulk_create(
+        incoming,
+        batch_size=1,
+        update_conflicts=True,
+        update_fields=[VISIBILITY_FIELD],
+        unique_fields=["content_hash"],
+    )
+
+    assert assert_every_chunk_carries_its_sources_scope(stored) == EMPLOYEE_ONLY
+
+
+def test_a_null_key_upsert_that_updated_another_row_is_refused(employee):
+    """A NULL key's term must not find a row the upsert never wrote.
+
+    ``content_hash``'s constraint is replaced, inside this test's transaction, by
+    ``UNIQUE NULLS NOT DISTINCT``. Postgres runs the DDL transactionally, so the test's
+    rollback restores the original constraint. Under it, NULL does conflict, so an object
+    with no hash updates the one hashless row, even though its pk names a different stored
+    row. Matched by pk alone, the term found that other, untouched row, and the count passed.
+    The hashless row was left narrowed with wide chunks. Matched by pk with the hash still
+    NULL, the term finds nothing, and the upsert is refused and rolled back.
+    """
+    table = connection.ops.quote_name(Document._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT conname FROM pg_constraint WHERE conrelid = %s::regclass AND contype = 'u'",
+            [Document._meta.db_table],
+        )
+        replaced = [name for (name,) in cursor.fetchall()]
+        for name in replaced:
+            cursor.execute(f"ALTER TABLE {table} DROP CONSTRAINT {connection.ops.quote_name(name)}")
+        cursor.execute(
+            f"ALTER TABLE {table} ADD CONSTRAINT d144_content_hash_nulls_not_distinct "
+            "UNIQUE NULLS NOT DISTINCT (content_hash)"
+        )
+    assert replaced, "content_hash's own unique constraint was there to replace"
+    hashless = make_document(employee, roles=BOTH_ROLES)
+    hashed = make_document(employee, roles=BOTH_ROLES, content_hash=CONTENT_HASH)
+    incoming = Document(
+        title="No hash, and the pk of another row",
+        file_type="pdf",
+        uploaded_by=employee,
+        visible_to_roles=ADMINISTRATOR_ONLY,
+    )
+    incoming.pk = hashed.pk
+
+    with pytest.raises(visibility.UpsertCascadeError):
+        Document.objects.bulk_create(
+            [incoming],
+            update_conflicts=True,
+            update_fields=[VISIBILITY_FIELD],
+            unique_fields=["content_hash"],
+        )
+
+    assert Document.objects.get(pk=hashless.pk).visible_to_roles == BOTH_ROLES
+    assert stamps_of(hashless) == [BOTH_ROLES, BOTH_ROLES]
+    assert stamps_of(hashed) == [BOTH_ROLES, BOTH_ROLES]
+
+
+WORKER_TIMEOUT_SECONDS = 10
+
+
+@pytest.mark.django_db(transaction=True, serialized_rollback=True)
+def test_a_row_another_connection_moves_into_the_filter_mid_update_is_left_alone(
+    employee, monkeypatch
+):
+    """update() reads the keys in one statement and updates in another.
+
+    Under READ COMMITTED a row another connection commits into the filter between the two
+    statements was updated but, never read, not re-stamped. A second connection, on its own
+    thread, moves a row into the filter at exactly that point. The UPDATE is now held to the
+    keys read, so that row is not updated at all, and source and chunks still agree.
+
+    ``transaction=True`` because the other connection cannot see uncommitted rows.
+    ``serialized_rollback=True`` because every transactional test here must have it: it
+    reloads the rows the migrations seeded, the roles among them, that the flush after a
+    transactional test removes (``apps/documents/tests/test_classification_lock_order.py``).
+    Every wait has a timeout, so a regression fails rather than hangs.
+    """
+    identified = make_document(employee, roles=BOTH_ROLES)
+    late = make_document(employee, roles=BOTH_ROLES)
+    Document.objects.filter(pk=identified.pk).update(department="Finance")
+    real_update = models.QuerySet.update
+    moved = []
+
+    def move_late_into_the_filter():
+        try:
+            Document.objects.filter(pk=late.pk).update(department="Finance")
+        finally:
+            connection.close()  # this thread's own connection
+
+    def update_after_the_other_connection_moves_a_row(self, **kwargs):
+        if self.model is Document and VISIBILITY_FIELD in kwargs and not moved:
+            moved.append(True)
+            worker = threading.Thread(target=move_late_into_the_filter)
+            worker.start()
+            worker.join(timeout=WORKER_TIMEOUT_SECONDS)
+            assert not worker.is_alive(), "the other connection's UPDATE did not finish"
+        return real_update(self, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(models.QuerySet, "update", update_after_the_other_connection_moves_a_row)
+        Document.objects.filter(department="Finance").update(visible_to_roles=ADMINISTRATOR_ONLY)
+
+    assert moved == [True]
+    assert Document.objects.get(pk=late.pk).department == "Finance"  # the other write committed
+    assert assert_every_chunk_carries_its_sources_scope(identified) == ADMINISTRATOR_ONLY
+    assert assert_every_chunk_carries_its_sources_scope(late) == BOTH_ROLES
