@@ -25289,7 +25289,9 @@ D-47's override, and nothing in the repository reached any of them:
     3. **An object with a NULL in its key is matched on its whole key**, its NULL columns required
        to be NULL, and on its pk. Under a plain unique constraint NULL never conflicts, so such an
        object was inserted under its own pk. Under a NULLS NOT DISTINCT constraint, single-column
-       or composite, the term finds no other row, and rule 4 refuses the upsert.
+       or composite, the term can find only the object's own row. If the upsert updated another
+       row, the term finds nothing and rule 4 refuses the upsert; if it updated the object's own
+       row, the upsert is accepted and re-stamped.
     4. **A read-back that finds fewer rows than were counted rolls the upsert back**, with
        `UpsertCascadeError` raised inside the `atomic()`. Example: varchar drops spaces padded
        past its length, so a padded `content_hash` conflicts with the stored row but no longer
@@ -25403,9 +25405,13 @@ header decoding, which runs no upsert.
 
 - The run used `apps/core/tests/test_visibility_cascade.py` with `--create-db`.
 - `apps/core/visibility.py` was restored byte for byte after each of the 29 runs. Its SHA-256
-  matched afterwards, `180be8d7…`, the file committed as `fe81db6`.
+  matched afterwards, `0cadd653…`, the file committed as `a96f6ce`. That commit changed only
+  docstrings after `fe81db6`, and the whole set was re-run on it; `fe81db6`'s own run, on
+  `180be8d7…`, gave the same table.
 - R0 is informational: the file as finally checked, `3a2b82f`, against the final tests. It fails
-  the 7 new or changed cases for the reasons the final check reported.
+  the 7 new or changed cases. Five fail for the faults the final check reported. The two
+  empty-batch cases fail because that code issued a SAVEPOINT pair for an empty batch, which
+  `fe81db6` also changed.
 - The coordinating session rebuilt the per-run counts from the same XML with its own script, and
   they agree.
 - Every D-144 test case (74 of the file's 114) fails under at least one break, and every break
@@ -25507,8 +25513,20 @@ These routes are pinned only as rows in that table, which the docstring-claims t
 behavioural test pins them. Their measurements are the reviewers' probes. Nothing in the
 repository uses any of them on a source.
 
-**Other limits.**
+**Other limits.** The first three were found by the last security check, and none has a live path:
 
+- **The locked read-back can deadlock.** If `update()` locks one row, and another transaction
+  holding a row this update read then asks for the locked one, Postgres detects the cycle and
+  aborts one transaction, which rolls back whole. Measured: the update was aborted, the other
+  transaction committed with its own cascade, and both rows ended with source and chunks agreeing.
+  No production code takes two source locks in one transaction: ingestion, summaries, deletion,
+  reindex and classification each lock one source.
+- **Rule 2 assumes a key value prepares to the same database value every time**, as Django's own
+  field values do. Measured: a Python object whose `str()` named one row at the INSERT and another
+  at the read-back left the first row narrowed with wide chunks. It held before `fe81db6` too.
+- **A refused upsert leaves nothing in the database, but a file a `FileField` stored during the
+  INSERT stays in `MEDIA_ROOT`.** Measured with rule 4's padded hash. Nothing serves `MEDIA_ROOT`,
+  and no upsert carries files today.
 - **The lock test shows the mechanism, not the overlap.** It shows the row stays locked through
   the re-stamp window: a competing write times out. That the competing write then runs its own
   cascade after this transaction commits is shown in sequence, not as two live transactions
@@ -25551,7 +25569,19 @@ D-143, on `main` at `3b25cc7` (PR #130). The branch is `fix/FR-11-upsert-restamp
 - `9e71afe`, the first review's fixes;
 - `26b1f20`, the positional `save()` fix;
 - `7b30443`, the re-review's fixes;
-- `3a2b82f`, this record again;
-- `fe81db6`, the final check's fixes.
+- `3a2b82f` and `73f3dc1`, this record again;
+- `fe81db6`, the final check's fixes;
+- `a96f6ce`, the last security check's docstring corrections.
 
-**Final checks.** Pending at this commit: the security check and the requirements audit of `fe81db6`, and CI on the pushed branch. They are recorded here when they return.
+**Final checks.** The last pass ran on `73f3dc1`, whose code is `fe81db6`'s.
+
+- **Security: PASS WITH NOTES.** R1, R2, R3 and the slip are closed: the composite NULLS NOT
+  DISTINCT upsert is refused, both expression keys are refused before the INSERT, and the
+  narrower race's competing write now waits for the lock and then commits with its own cascade.
+  Its three new items, the deadlock, rule 2's assumption and the stored file, have no live path.
+  They are named under "Other limits". The code's docstrings that overstated them were corrected
+  in `a96f6ce`, and the break set was re-run on that file.
+- **Audit: COMPLETE WITH NOTES.** The branch meets the definition of done, and N7–N9 are closed.
+  Its two notes on this entry, rule 3's NULLS NOT DISTINCT sentence and R0's reasons, are
+  corrected above.
+- **CI:** run 46384440680 on `73f3dc1` passed both jobs: the Django suite on Postgres, and the front end's lint, build and `npm test`. CI on the final head runs with the pull request.
