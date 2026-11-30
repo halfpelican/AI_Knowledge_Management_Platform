@@ -354,6 +354,34 @@ def test_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_close
         assert ActionItem.objects.filter(meeting=meeting).count() == 1
 
 
+def test_an_edit_of_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed(
+    session_client, monkeypatch
+):
+    """The PATCH's meeting lock reads through the caller's scope (D-53, D-145); the item's own lock
+    does not. So a meeting narrowed to Administrators after the scoped lookup and before the lock
+    is the 404 for an Employee, and the item is unchanged. Its mirror: the Administrator, whom the
+    narrowed meeting still admits, has the edit applied."""
+    meeting = a_meeting()
+    item = an_item(meeting, origin="ai", passages=[1])
+    before = snapshot(item)
+    delete_after_the_permission_check(
+        monkeypatch,
+        lambda: Meeting.objects.filter(pk=meeting.pk).update(visible_to_roles=[ADMINISTRATOR_ROLE_NAME]),
+    )
+    body = {"description": "Send the revised notice"}
+
+    response = session_client.client.patch(item_url(meeting.id, item.id), body, format="json")
+
+    if session_client.role_name == EMPLOYEE_ROLE_NAME:
+        unknown = session_client.client.patch(item_url(uuid.uuid4(), item.id), body, format="json")
+        assert response.status_code == unknown.status_code == 404, response.content
+        assert response.json() == unknown.json() == NOT_FOUND
+        assert snapshot(item) == before
+    else:
+        assert response.status_code == 200, response.content
+        assert snapshot(item)["description"] == body["description"]
+
+
 def test_an_edit_never_inserts_an_item_whose_row_has_gone():
     """``edit_action_item`` saves with ``force_update`` (D-145). The PATCH holds the locks that keep
     the row there; were it gone anyway, the save raises rather than inserting the item again."""

@@ -418,6 +418,36 @@ def test_post_for_a_meeting_deleted_after_its_run_is_requested_is_the_scoped_404
     assert not MeetingSummary.objects.exists() and not ActionItem.objects.exists()
 
 
+def test_post_for_a_meeting_narrowed_out_of_the_callers_scope_before_its_lock_fails_closed(
+    session_client, monkeypatch, django_capture_on_commit_callbacks
+):
+    """The POST's lock reads through the caller's scope (D-53, D-145), so a meeting narrowed to
+    Administrators after the scoped lookup and before the lock is the 404 for an Employee, with no
+    run written. Its mirror: the Administrator, whom the narrowed meeting still admits, has the run
+    requested, the 202 the contract gives."""
+    meeting = stored_meeting()
+    permitted = views.require_contribute_content
+
+    def permit_then_narrow(request, view):
+        permitted(request, view)
+        Meeting.objects.filter(pk=meeting.pk).update(visible_to_roles=[ADMINISTRATOR_ROLE_NAME])
+
+    monkeypatch.setattr("apps.api.views.require_contribute_content", permit_then_narrow)
+
+    with django_capture_on_commit_callbacks(execute=False):
+        response = session_client.client.post(url(meeting.id))
+
+    if session_client.role_name == ADMINISTRATOR_ROLE_NAME:
+        assert response.status_code == 202, response.content
+        assert response.json()["status"] == SUMMARY_PROCESSING
+        assert MeetingSummary.objects.filter(meeting=meeting).count() == 1
+    else:
+        unknown = session_client.client.post(url(uuid.uuid4()))
+        assert response.status_code == unknown.status_code == 404, response.content
+        assert response.json() == unknown.json() == NOT_FOUND
+        assert not MeetingSummary.objects.exists()
+
+
 def test_request_summary_decides_too_short_under_its_lock():
     """``request_summary`` reads the transcript's length from the row it has locked (D-145), so a
     too-short meeting deleted before its lock raises ``Meeting.DoesNotExist``, never
