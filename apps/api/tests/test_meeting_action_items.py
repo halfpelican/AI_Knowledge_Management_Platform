@@ -15,6 +15,7 @@ import uuid
 from datetime import date
 
 import pytest
+from django.db import DatabaseError, transaction
 
 from apps.accounts.models import RolePermission
 from apps.api import views
@@ -29,7 +30,7 @@ from apps.core.constants import (
 )
 from apps.meetings.deletion import delete_meeting
 from apps.meetings.models import ActionItem, Meeting
-from apps.meetings.summaries import add_action_item
+from apps.meetings.summaries import edit_action_item
 from apps.meetings.tests.summary_builders import TITLE, action, draft, summarised, transcript
 
 pytestmark = pytest.mark.django_db
@@ -242,28 +243,40 @@ def test_an_added_item_is_listed_after_the_extracted_ones(session_client, django
     ]
 
 
-# --- A meeting deleted while an item is added (D-143) ------------------------------------------------
+# --- A meeting or an item deleted while it is written (D-143, D-145) ---------------------------------
 #
-# D-99's delete can land after the add's scoped lookup. Each test runs the real ``delete_meeting`` at
-# the point it names. The first is the window D-143 closes; the second is one it names and leaves.
+# D-99's delete, or another person's delete of one item, can land after a write's scoped lookup. Each
+# route locks the meeting's row after its permission check and decides the rest under it (D-145), so
+# the one place a deletion can land is between that check and the lock. Each test runs the real
+# ``delete_meeting``, or deletes the item, there. A deletion after the lock waits for the reply; one
+# connection cannot show that, so test_action_item_edit_lock.py shows it for the PATCH, on two.
 
 
-def test_adding_to_a_meeting_deleted_before_the_item_is_written_is_the_scoped_404_and_writes_nothing(
-    session_client, monkeypatch
+def delete_after_the_permission_check(monkeypatch, delete):
+    """Run ``delete`` right after the route's permission check, before its lock (D-145)."""
+    permitted = views.require_contribute_content
+
+    def permit_then_delete(request, view):
+        permitted(request, view)
+        delete()
+
+    monkeypatch.setattr("apps.api.views.require_contribute_content", permit_then_delete)
+
+
+@pytest.mark.parametrize("with_owner", [False, True], ids=["no_owner", "with_owner"])
+def test_adding_to_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing(
+    session_client, monkeypatch, administrator, with_owner
 ):
-    """Deleted after the scoped lookup, the permission check and the body's validation, before
-    ``add_action_item`` locks the row. The lookup's own 404, word for word: the answer an id naming
-    no meeting gets. Until D-143 the lock's ``Meeting.DoesNotExist`` went unhandled and the caller
-    got a 500. No item is written."""
+    """The lookup's own 404, word for word: the answer an id naming no meeting gets. No item is
+    written. Until D-143 a body with no owner was an unhandled 500 here. Until D-145 a body with an
+    ``owner_id`` was validated before any lock, so the deletion made it the 400 for an owner who
+    cannot read the meeting, from either role."""
     meeting = a_meeting()
     an_item(meeting)  # an item the deletion takes with the meeting
     body = {"description": "Book the boardroom"}
-
-    def delete_then_add(target, **fields):
-        delete_meeting(target)
-        return add_action_item(target, **fields)
-
-    monkeypatch.setattr("apps.api.views.add_action_item", delete_then_add)
+    if with_owner:
+        body["owner_id"] = str(administrator.id)
+    delete_after_the_permission_check(monkeypatch, lambda: delete_meeting(meeting))
 
     response = session_client.client.post(items_url(meeting.id), body, format="json")
     unknown = session_client.client.post(items_url(uuid.uuid4()), body, format="json")
@@ -273,31 +286,112 @@ def test_adding_to_a_meeting_deleted_before_the_item_is_written_is_the_scoped_40
     assert not ActionItem.objects.exists()
 
 
-def test_an_owner_sent_for_a_meeting_deleted_before_the_body_is_read_is_the_owners_400(
+def test_editing_an_item_of_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_writes_nothing(
     session_client, monkeypatch, administrator
 ):
-    """Named in D-143 and not closed: the body is validated before any lock, and an ``owner_id`` is
-    checked against the meeting's scope as it then stands. Nobody can read a meeting deleted by
-    then, so the answer is the 400 for an owner who cannot, from either role. It carries nothing of
-    the meeting, and no item is written."""
+    """The lookup's own 404, word for word, and no item is written, whatever the body. Before D-145
+    a deletion landing here was the same 404, because the PATCH read the item after its permission
+    check; its unhandled 500 came from a deletion after that read, before the save, a window D-145
+    closes by holding the locks across it (test_action_item_edit_lock.py)."""
     meeting = a_meeting()
-    an_item(meeting)
-    permitted = views.require_contribute_content
+    item = an_item(meeting, origin="ai", passages=[1])
+    body = {"description": "Send the revised notice", "owner_id": str(administrator.id)}
+    delete_after_the_permission_check(monkeypatch, lambda: delete_meeting(meeting))
 
-    def permit_then_delete(request, view):
-        permitted(request, view)
-        delete_meeting(meeting)
+    response = session_client.client.patch(item_url(meeting.id, item.id), body, format="json")
+    unknown = session_client.client.patch(item_url(uuid.uuid4(), item.id), body, format="json")
 
-    monkeypatch.setattr("apps.api.views.require_contribute_content", permit_then_delete)
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND
+    assert not ActionItem.objects.exists()
 
-    response = session_client.client.post(
-        items_url(meeting.id),
-        {"description": "Book the boardroom", "owner_id": str(administrator.id)},
-        format="json",
+
+def test_editing_an_item_deleted_before_the_lock_is_the_scoped_404_and_does_not_bring_it_back(
+    session_client, monkeypatch
+):
+    """Another person's delete, or a Regenerate replacing an extracted item nobody had touched,
+    lands after the scoped lookup and before the lock. The item is read under the lock, so the
+    answer is the 404 an item of no meeting gets, and the item stays gone. A delete landing after
+    that read waits for the edit (test_action_item_edit_lock.py); until D-145 it did not, and the
+    edit's save re-created the item."""
+    meeting = a_meeting()
+    item = an_item(meeting, origin="ai", passages=[1])
+    other = an_item(meeting, description="Book the boardroom", position=1)
+    kept = snapshot(other)
+    delete_after_the_permission_check(monkeypatch, lambda: ActionItem.objects.filter(pk=item.pk).delete())
+    body = {"description": "Send the revised notice"}
+
+    response = session_client.client.patch(item_url(meeting.id, item.id), body, format="json")
+    unknown = session_client.client.patch(item_url(meeting.id, uuid.uuid4()), body, format="json")
+
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND
+    assert not ActionItem.objects.filter(pk=item.pk).exists()
+    assert snapshot(other) == kept
+
+
+def test_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed(session_client, monkeypatch):
+    """The lock reads the meeting through the caller's scope (D-53, D-145), so a meeting narrowed to
+    Administrators after the scoped lookup and before the lock is the 404 for an Employee, as the
+    lookup itself would now answer, and no item is written. Its mirror: the Administrator, whom the
+    narrowed meeting still admits, has the item added."""
+    meeting = a_meeting()
+    delete_after_the_permission_check(
+        monkeypatch,
+        lambda: Meeting.objects.filter(pk=meeting.pk).update(visible_to_roles=[ADMINISTRATOR_ROLE_NAME]),
     )
+    body = {"description": "Book the boardroom"}
 
-    assert response.status_code == 400, response.content
-    assert response.json() == {"owner_id": [OWNER_CANNOT_SEE_MEETING_MESSAGE]}
+    response = session_client.client.post(items_url(meeting.id), body, format="json")
+
+    if session_client.role_name == EMPLOYEE_ROLE_NAME:
+        unknown = session_client.client.post(items_url(uuid.uuid4()), body, format="json")
+        assert response.status_code == unknown.status_code == 404, response.content
+        assert response.json() == unknown.json() == NOT_FOUND
+        assert not ActionItem.objects.exists()
+    else:
+        assert response.status_code == 201, response.content
+        assert ActionItem.objects.filter(meeting=meeting).count() == 1
+
+
+def test_an_edit_of_a_meeting_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed(
+    session_client, monkeypatch
+):
+    """The PATCH's meeting lock reads through the caller's scope (D-53, D-145); the item's own lock
+    does not. So a meeting narrowed to Administrators after the scoped lookup and before the lock
+    is the 404 for an Employee, and the item is unchanged. Its mirror: the Administrator, whom the
+    narrowed meeting still admits, has the edit applied."""
+    meeting = a_meeting()
+    item = an_item(meeting, origin="ai", passages=[1])
+    before = snapshot(item)
+    delete_after_the_permission_check(
+        monkeypatch,
+        lambda: Meeting.objects.filter(pk=meeting.pk).update(visible_to_roles=[ADMINISTRATOR_ROLE_NAME]),
+    )
+    body = {"description": "Send the revised notice"}
+
+    response = session_client.client.patch(item_url(meeting.id, item.id), body, format="json")
+
+    if session_client.role_name == EMPLOYEE_ROLE_NAME:
+        unknown = session_client.client.patch(item_url(uuid.uuid4(), item.id), body, format="json")
+        assert response.status_code == unknown.status_code == 404, response.content
+        assert response.json() == unknown.json() == NOT_FOUND
+        assert snapshot(item) == before
+    else:
+        assert response.status_code == 200, response.content
+        assert snapshot(item)["description"] == body["description"]
+
+
+def test_an_edit_never_inserts_an_item_whose_row_has_gone():
+    """``edit_action_item`` saves with ``force_update`` (D-145). The PATCH holds the locks that keep
+    the row there; were it gone anyway, the save raises rather than inserting the item again."""
+    item = an_item(a_meeting(), origin="ai", passages=[1])
+    ActionItem.objects.filter(pk=item.pk).delete()
+
+    with pytest.raises(DatabaseError):
+        with transaction.atomic():
+            edit_action_item(item, description="Send the revised notice")
+
     assert not ActionItem.objects.exists()
 
 

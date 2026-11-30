@@ -3,7 +3,9 @@
 ``POST /api/documents``, ``POST /api/meetings`` and ``POST /api/documents/{id}/reprocess`` share
 one slot per user (``apps/api/ingestion_slot.py``), as they share D-79's ``ingestion`` rate. It
 is taken after every rejection a route can make and right before ingestion, and released in
-``finally`` only if its token still matches. While it is held, another ingestion from the same
+``finally`` only if its token still matches. The one exception since D-145 is a reprocess of a
+document whose row another request holds: it takes the slot before it waits for the row, so its
+429 comes first (apps/api/tests/test_reprocess_busy_row.py). While it is held, another ingestion from the same
 user, on any of the three routes, is answered at once with a 429 that carries ``code``, stores
 nothing and reaches no provider.
 
@@ -256,7 +258,8 @@ def test_a_refused_ingestion_is_refused_so_while_the_slot_is_held(
     session_client, monkeypatch, upload
 ):
     """The slot is taken after every rejection (D-85), so a request each route would refuse is
-    answered exactly so while the user's slot is held, never 429."""
+    answered exactly so while the user's slot is held, never 429. (A reprocess of a document whose
+    row another request holds is the one exception, D-145; no row is held here.)"""
     client = session_client.client
     own_role = session_client.role_name
     indexed = post_upload(client, upload("sample.pdf"), title="Already indexed")

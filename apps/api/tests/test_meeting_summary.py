@@ -32,7 +32,7 @@ from apps.core.constants import (
     SUMMARY_UNAVAILABLE,
 )
 from apps.ai.testing import STUB_ACTION_ITEM, STUB_CHAT_MODEL, STUB_DECISION, stub_summary_sentence
-from apps.api.views import SUMMARY_TOO_SHORT_MESSAGE
+from apps.api import views
 from apps.meetings.deletion import delete_meeting
 from apps.meetings.models import ActionItem, Meeting, MeetingSummary
 from apps.meetings.summaries import request_summary
@@ -314,16 +314,12 @@ def test_a_role_without_contribute_content_reads_the_summary_and_cannot_generate
     assert MeetingSummary.objects.filter(meeting=meeting).count() == 1
 
 
-# --- A meeting deleted while its summary is requested (D-143) ---------------------------------------
+# --- A meeting deleted while its summary is requested (D-143, D-145) -------------------------------
 #
-# D-99's delete can land after the POST's scoped lookup. Each test runs the real ``delete_meeting``
-# at the point it names, as a concurrent request's would land there. The first is the window D-143
-# closes. The other two are the windows it names and leaves: neither raises, and what each test
-# holds is that the reply carries nothing of the meeting.
-
-NOTHING_OF_THE_MEETING = {
-    "status": None, "queued_for_retry": False, "summary": None, "action_items": [], "can_edit": True,
-}
+# D-99's delete can land after the POST's scoped lookup. The POST holds the meeting's row lock from
+# its permission check to the run's commit, and again while it reads the reply (D-145), so a
+# deletion can land in two places: before the first lock, and between the two. Each test runs the
+# real ``delete_meeting`` at one of them. Either is the lookup's own 404, word for word.
 
 
 def with_a_summary_and_an_item(capture) -> Meeting:
@@ -334,21 +330,25 @@ def with_a_summary_and_an_item(capture) -> Meeting:
     return meeting
 
 
-def test_post_for_a_meeting_deleted_before_its_run_is_requested_is_the_scoped_404_and_starts_nothing(
+def delete_after_the_permission_check(monkeypatch, meeting):
+    """Run ``delete_meeting`` right after the POST's permission check, before its first lock."""
+    permitted = views.require_contribute_content
+
+    def permit_then_delete(request, view):
+        permitted(request, view)
+        delete_meeting(meeting)
+
+    monkeypatch.setattr("apps.api.views.require_contribute_content", permit_then_delete)
+
+
+def test_post_for_a_meeting_deleted_before_its_lock_is_the_scoped_404_and_starts_nothing(
     session_client, monkeypatch, django_capture_on_commit_callbacks, stub_ai_service
 ):
-    """Deleted after the scoped lookup and the permission check, before ``request_summary`` locks
-    the row. The lookup's own 404, word for word: the answer an id naming no meeting gets. Until
-    D-143 the lock's ``Meeting.DoesNotExist`` went unhandled and the caller got a 500. No run is
-    written and none starts."""
+    """Deleted after the scoped lookup and the permission check, before the POST locks the row.
+    No run is written and none starts. Until D-143 this was an unhandled 500."""
     meeting = with_a_summary_and_an_item(django_capture_on_commit_callbacks)
     calls_before = len(stub_ai_service.summarise_calls)
-
-    def delete_then_request(target, **kwargs):
-        delete_meeting(target)
-        return request_summary(target, **kwargs)
-
-    monkeypatch.setattr("apps.api.views.request_summary", delete_then_request)
+    delete_after_the_permission_check(monkeypatch, meeting)
 
     with django_capture_on_commit_callbacks(execute=True) as callbacks:
         response = session_client.client.post(url(meeting.id))
@@ -360,18 +360,40 @@ def test_post_for_a_meeting_deleted_before_its_run_is_requested_is_the_scoped_40
     assert len(stub_ai_service.summarise_calls) == calls_before
 
 
-def test_post_for_a_meeting_deleted_after_its_run_is_requested_is_answered_with_nothing_of_it(
+def test_post_for_a_too_short_meeting_deleted_before_its_lock_is_the_scoped_404(session_client, monkeypatch):
+    """FR-16's 422 for a transcript under the minimum is decided under the lock (D-145), so a
+    meeting deleted before it is the 404. Until D-145 the 422 was decided from the transcript the
+    scoped lookup had read, and a meeting deleted by then was still answered it, beside an empty
+    state."""
+    meeting = stored_meeting(words=MINIMUM_SUMMARY_TRANSCRIPT_LENGTH - 1)
+    ActionItem.objects.create(meeting=meeting, description="Send the notice", origin="user")
+    delete_after_the_permission_check(monkeypatch, meeting)
+
+    response = session_client.client.post(url(meeting.id))
+    unknown = session_client.client.post(url(uuid.uuid4()))
+
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND
+    assert not MeetingSummary.objects.exists() and not ActionItem.objects.exists()
+
+
+def test_post_for_a_meeting_deleted_after_its_run_is_requested_is_the_scoped_404(
     session_client, monkeypatch, django_capture_on_commit_callbacks, stub_ai_service
 ):
-    """Named in D-143 and not closed: the run's transaction has committed, and the meeting goes,
-    with that run, before the reply is read. The reply is read from the database, never built from
-    what the request held, so it is a 200 with no run, no summary and no items.
+    """The run's transaction has committed, and the meeting goes, with that run, before the reply's
+    lock. The reply is the 404. Until D-145 the reply was read with no lock, from what was left: a
+    200 with no run, no summary and no items, whose ``status`` null said no summary was ever asked.
 
     **What this does not show is the run.** Here the commit callback that starts it is held until
     the capture ends, after the deletion, so the run finds no row and calls no provider. On a
     server the callback fires as the run's transaction commits, before this deletion, so the run
     may already have called the provider; whatever it writes goes with the meeting, because the
-    run and the deletion both lock the meeting's row first (D-143's security review, finding 1)."""
+    run and the deletion both lock the meeting's row first (D-143's security review, finding 1).
+
+    **Where the deletion is placed.** On a server it waits for the first lock and lands in the gap
+    between the two. A test has one connection, so it deletes at the end of the run's transaction,
+    which then completes: the reply's lock finds what a deletion in that gap leaves. Placed inside
+    the reply's own transaction instead, the deletion would be rolled back with the 404."""
     meeting = with_a_summary_and_an_item(django_capture_on_commit_callbacks)
     calls_before = len(stub_ai_service.summarise_calls)
     seen = {}
@@ -386,35 +408,56 @@ def test_post_for_a_meeting_deleted_after_its_run_is_requested_is_answered_with_
 
     with django_capture_on_commit_callbacks(execute=True) as callbacks:
         response = session_client.client.post(url(meeting.id))
+    unknown = session_client.client.post(url(uuid.uuid4()))
 
     assert seen["runs"] == 2  # the regenerate's run had been written before the deletion
-    assert response.status_code == 200, response.content
-    assert response.json() == NOTHING_OF_THE_MEETING
+    assert response.status_code == unknown.status_code == 404, response.content
+    assert response.json() == unknown.json() == NOT_FOUND
     # The test's ordering, not a server's: the callback ran after the deletion (the docstring).
     assert len(callbacks) == 1 and len(stub_ai_service.summarise_calls) == calls_before
     assert not MeetingSummary.objects.exists() and not ActionItem.objects.exists()
 
 
-def test_post_for_a_too_short_meeting_deleted_meanwhile_is_its_422_with_nothing_of_it(
-    session_client, monkeypatch
+def test_post_for_a_meeting_narrowed_out_of_the_callers_scope_before_its_lock_fails_closed(
+    session_client, monkeypatch, django_capture_on_commit_callbacks
 ):
-    """Named in D-143 and not closed: FR-16's 422 for a transcript under the minimum is decided
-    before any lock, from the transcript the scoped lookup read. A meeting deleted by then is still
-    answered that 422, and the state beside it is read from the database, where nothing is left."""
+    """The POST's lock reads through the caller's scope (D-53, D-145), so a meeting narrowed to
+    Administrators after the scoped lookup and before the lock is the 404 for an Employee, with no
+    run written. Its mirror: the Administrator, whom the narrowed meeting still admits, has the run
+    requested, the 202 the contract gives."""
+    meeting = stored_meeting()
+    permitted = views.require_contribute_content
+
+    def permit_then_narrow(request, view):
+        permitted(request, view)
+        Meeting.objects.filter(pk=meeting.pk).update(visible_to_roles=[ADMINISTRATOR_ROLE_NAME])
+
+    monkeypatch.setattr("apps.api.views.require_contribute_content", permit_then_narrow)
+
+    with django_capture_on_commit_callbacks(execute=False):
+        response = session_client.client.post(url(meeting.id))
+
+    if session_client.role_name == ADMINISTRATOR_ROLE_NAME:
+        assert response.status_code == 202, response.content
+        assert response.json()["status"] == SUMMARY_PROCESSING
+        assert MeetingSummary.objects.filter(meeting=meeting).count() == 1
+    else:
+        unknown = session_client.client.post(url(uuid.uuid4()))
+        assert response.status_code == unknown.status_code == 404, response.content
+        assert response.json() == unknown.json() == NOT_FOUND
+        assert not MeetingSummary.objects.exists()
+
+
+def test_request_summary_decides_too_short_under_its_lock():
+    """``request_summary`` reads the transcript's length from the row it has locked (D-145), so a
+    too-short meeting deleted before its lock raises ``Meeting.DoesNotExist``, never
+    ``TranscriptTooShort`` from a row that has gone. Its callers outside the route rely on that."""
     meeting = stored_meeting(words=MINIMUM_SUMMARY_TRANSCRIPT_LENGTH - 1)
-    ActionItem.objects.create(meeting=meeting, description="Send the notice", origin="user")
+    Meeting.objects.filter(pk=meeting.pk).delete()
 
-    def delete_then_request(target, **kwargs):
-        delete_meeting(target)
-        return request_summary(target, **kwargs)
-
-    monkeypatch.setattr("apps.api.views.request_summary", delete_then_request)
-
-    response = session_client.client.post(url(meeting.id))
-
-    assert response.status_code == 422, response.content
-    assert response.json() == {**NOTHING_OF_THE_MEETING, "detail": SUMMARY_TOO_SHORT_MESSAGE}
-    assert not MeetingSummary.objects.exists() and not ActionItem.objects.exists()
+    with pytest.raises(Meeting.DoesNotExist):
+        request_summary(meeting)
+    assert not MeetingSummary.objects.exists()
 
 
 # --- A run a stopped server left behind -------------------------------------------------------------

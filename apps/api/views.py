@@ -13,7 +13,7 @@ from django.contrib.auth import authenticate, get_user_model, update_session_aut
 from django.contrib.auth import login as django_login
 from django.contrib.auth import logout as django_logout
 from django.core.exceptions import SuspiciousFileOperation
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import Exists, OuterRef, Prefetch
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.middleware.csrf import get_token
@@ -1593,6 +1593,50 @@ def scoped_document_or_404(request, pk):
     )
 
 
+def lock_document_or_404(request, document, *, nowait=False):
+    """The document's row, locked until the caller's transaction ends; the lookup's 404 if gone.
+
+    Call it inside ``transaction.atomic()``, after the scoped lookup and the permission check, and
+    decide everything else under it (D-145). ``delete_document`` locks the same row first, so a
+    deletion either committed before this, and the answer is the 404 an id naming no document
+    gets, or arrives later and waits until the reply has been decided. The row is read again
+    here, so every check that follows reads it as it now stands, not as the scoped lookup found it.
+
+    It is read through ``scoped_documents``, the lookup's own scope (D-53), so a document narrowed
+    out of the caller's scope before the lock is that 404 too: it fails closed, as the lookup does.
+    ``nowait=True`` raises at once if another transaction holds the row (see
+    ``lock_document_now_or_none``).
+    """
+    locked = (
+        scoped_documents(role_name=permission_scope(request.user))
+        .select_for_update(nowait=nowait)
+        .filter(pk=document.pk)
+        .first()
+    )
+    if locked is None:
+        raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
+    return locked
+
+
+LOCK_NOT_AVAILABLE = "55P03"  # PostgreSQL's SQLSTATE for a NOWAIT lock another transaction holds
+
+
+def lock_document_now_or_none(request, document):
+    """``lock_document_or_404``, if the row's lock is free now; None if another transaction holds it.
+
+    The lock is asked for with ``NOWAIT`` inside a savepoint, so a refusal aborts only the
+    savepoint and the caller's transaction goes on. A document that has gone is still the 404.
+    Reprocess uses it to keep D-85's order without a thread waiting on a busy row (D-145).
+    """
+    try:
+        with transaction.atomic():
+            return lock_document_or_404(request, document, nowait=True)
+    except OperationalError as exc:
+        if getattr(exc.__cause__, "sqlstate", None) != LOCK_NOT_AVAILABLE:
+            raise
+        return None
+
+
 def require_contribute_content(request, view) -> None:
     """403 unless the caller's role holds ``contribute_content``, checked AFTER the scoped lookup.
 
@@ -2056,6 +2100,28 @@ def scoped_meeting_or_404(request, pk):
     )
 
 
+def lock_meeting_or_404(request, meeting):
+    """The meeting's row, locked until the caller's transaction ends; the lookup's 404 if gone.
+
+    ``lock_document_or_404``'s twin (D-145), read through ``scoped_meetings`` for the same reason
+    (D-53). ``delete_meeting`` locks the same row first, and so do ``request_summary``,
+    ``add_action_item`` and a run's ``_store``, which writes its summary and action items. So under
+    this lock the meeting stands still, and so does every write to its items but the item
+    DELETE's, which takes only the item's row; the PATCH locks that row too. The steps that change
+    only a run's own row (``run_summary``'s start, ``retry_summary``'s claim, and ``_fail`` with the
+    callers that go through it) lock that row alone.
+    """
+    locked = (
+        scoped_meetings(role_name=permission_scope(request.user))
+        .select_for_update()
+        .filter(pk=meeting.pk)
+        .first()
+    )
+    if locked is None:
+        raise Http404(MEETING_NOT_FOUND_MESSAGE)
+    return locked
+
+
 class MeetingDetailView(APIView):
     """``GET /api/meetings/{id}`` — FR-09: "once processed, the stored transcript is
     then viewable in full".
@@ -2111,8 +2177,10 @@ class MeetingDetailView(APIView):
 # the caller's scope and one that does not exist are one 404 (invariant 1). The three that write
 # then check ``contribute_content`` inside the method, after that lookup, as FR-10's routes and the
 # deletes check theirs (D-73's order): a permission class would answer 403 first and confirm the
-# meeting exists. A meeting deleted after that lookup and before ``request_summary`` or
-# ``add_action_item`` locks its row is the same 404, word for word (D-143).
+# meeting exists. The add, the PATCH and the summary POST then lock the meeting's row
+# (``lock_meeting_or_404``) and decide the rest under it: a meeting deleted before that lock is the
+# lookup's own 404, word for word, and one deleted after it waits until the reply is decided
+# (D-143, D-145). The item DELETE takes no meeting lock; the PATCH locks the item's row against it.
 
 
 def summary_response(request, view, meeting, *, too_short: bool = False):
@@ -2158,12 +2226,18 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
     (NFR-20), and the body says so. There is no 503 here, because no provider call is made while
     the request is open.
 
-    **A meeting deleted between the POST's scoped lookup and the lock ``request_summary`` takes on
-    its row is the lookup's own 404, word for word** (D-143; until then an unhandled 500). Two
-    windows are named there and not closed, and neither raises: a too-short transcript's 422 is
-    decided before any lock, and the reply is read after the run's transaction commits. A meeting
-    deleted in either is answered from what is left of it, which is nothing: that 422, or a 200,
-    with no run, no summary and no items.
+    **A meeting deleted after the POST's scoped lookup, and before either of its locks, is the
+    lookup's own 404, word for word** (D-143, D-145). One deleted while a lock is held waits for
+    it. The POST holds the meeting's row lock twice:
+
+    - **From the permission check to the run's commit.** The too-short 422, with its reply, and
+      the run are decided under it; the reply for a run is read under the second lock. A meeting deleted before it is the 404, with no run written or
+      started.
+    - **While the reply is read.** The run is started as its transaction commits, and a run the
+      server has no room for is queued then, so the reply is read after that commit to report
+      either. A meeting deleted between the two locks is the 404 too, where until D-145 it was a
+      200 with no run, no summary and no items. Its run may already have reached the provider;
+      whatever it stores goes with the meeting.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2177,21 +2251,29 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
     def post(self, request, pk):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
-        try:
-            request_summary(meeting, requested_by=request.user)
-        except TranscriptTooShort:
-            # FR-16 Validation: "rejected rather than submitted". Nothing was sent or stored.
-            return summary_response(request, self, meeting, too_short=True)
-        except Meeting.DoesNotExist:
-            # Deleted between the scoped lookup above and request_summary's lock on the row
-            # (D-143): the lookup's own 404, word for word. Nothing was written.
-            raise Http404(MEETING_NOT_FOUND_MESSAGE)
-        return summary_response(request, self, meeting)
+        with transaction.atomic():
+            lock_meeting_or_404(request, meeting)
+            try:
+                request_summary(meeting, requested_by=request.user)
+            except TranscriptTooShort:
+                # FR-16 Validation: "rejected rather than submitted". Nothing was sent or stored.
+                return summary_response(request, self, meeting, too_short=True)
+        with transaction.atomic():
+            lock_meeting_or_404(request, meeting)
+            return summary_response(request, self, meeting)
 
 
-def action_item_or_404(meeting, item_id):
-    """The item, if it is one of this meeting's; the meeting lookup's own 404 otherwise."""
-    item = action_items_of(meeting).filter(pk=item_id).first()
+def action_item_or_404(meeting, item_id, *, lock=False):
+    """The item, if it is one of this meeting's; the meeting lookup's own 404 otherwise.
+
+    ``lock=True`` locks the item's row too, until the caller's transaction ends (D-145): the
+    PATCH's, so that the item DELETE, which takes no meeting lock, cannot remove the row between
+    this read and the save.
+    """
+    items = action_items_of(meeting)
+    if lock:
+        items = items.select_for_update(of=("self",))
+    item = items.filter(pk=item_id).first()
     if item is None:
         raise Http404(MEETING_NOT_FOUND_MESSAGE)
     return item
@@ -2215,11 +2297,12 @@ class MeetingActionItemsView(APIView):
     loads them all (D-125's third note). DRF checks the throttle in ``initial()``, before the
     meeting is looked up, so a 429 is the same for every id.
 
-    **A meeting deleted between the scoped lookup and the lock ``add_action_item`` takes on its row
-    is the lookup's own 404, word for word** (D-143; until then an unhandled 500), and no item is
-    written. Named there and not closed: the body is validated before that lock, so an ``owner_id``
-    sent for a meeting deleted by then is the 400 for an owner who cannot read it, since nobody
-    can.
+    **A meeting deleted after the scoped lookup and before the route locks it is the lookup's own
+    404, word for word**, and no item is written (D-143, D-145). The meeting's row is locked after
+    the permission check, and the body, the owner's scope, the cap and the item are all decided
+    under it; a deletion that arrives after the lock waits for the reply. Until D-145 the body was
+    validated before any lock, so an ``owner_id`` sent for a meeting deleted by then was the 400
+    for an owner who cannot read it.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2229,17 +2312,15 @@ class MeetingActionItemsView(APIView):
     def post(self, request, pk):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
-        serializer = ActionItemWriteSerializer(data=request.data, context={"meeting": meeting})
-        serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
-        try:
-            item = add_action_item(meeting, by=request.user, **serializer.validated_data)
-        except TooManyActionItems:
-            return Response({"detail": ACTION_ITEM_LIMIT_MESSAGE}, status=status.HTTP_409_CONFLICT)
-        except Meeting.DoesNotExist:
-            # Deleted between the scoped lookup above and add_action_item's lock on the row
-            # (D-143): the lookup's own 404, word for word. No item was written.
-            raise Http404(MEETING_NOT_FOUND_MESSAGE)
-        return Response(ActionItemSerializer(item).data, status=status.HTTP_201_CREATED)
+        with transaction.atomic():
+            meeting = lock_meeting_or_404(request, meeting)
+            serializer = ActionItemWriteSerializer(data=request.data, context={"meeting": meeting})
+            serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
+            try:
+                item = add_action_item(meeting, by=request.user, **serializer.validated_data)
+            except TooManyActionItems:
+                return Response({"detail": ACTION_ITEM_LIMIT_MESSAGE}, status=status.HTTP_409_CONFLICT)
+            return Response(ActionItemSerializer(item).data, status=status.HTTP_201_CREATED)
 
 
 class MeetingActionItemView(APIView):
@@ -2252,6 +2333,15 @@ class MeetingActionItemView(APIView):
     confirmation FR-16 requires is the page's, since a confirmed request is all a server can see.
     An ``item_id`` that is not one of this meeting's is the meeting lookup's own 404. Both are in
     the "action_items" throttle scope with the add.
+
+    **The PATCH locks the meeting's row, then reads the item under it, locking the item's row too**
+    (D-145). A meeting or an item deleted after the scoped lookup and before those locks is then
+    the lookup's own 404; a deletion that arrives after them waits for the edit. The body and the
+    owner's scope are validated under the lock. An edit and a Regenerate, whose
+    ``_store`` holds the meeting's lock while it replaces the extracted items nobody touched, take
+    turns: an item the Regenerate replaced first is the 404, and an item edited first is kept by
+    it. Until D-145 the PATCH took no lock: a deleted meeting was an unhandled 500, and a deleted
+    item was a 200 whose save re-created it with the edit applied.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2261,11 +2351,15 @@ class MeetingActionItemView(APIView):
     def patch(self, request, pk, item_id):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
-        item = action_item_or_404(meeting, item_id)
-        serializer = ActionItemWriteSerializer(data=request.data, partial=True, context={"meeting": meeting})
-        serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
-        item = edit_action_item(item, by=request.user, **serializer.validated_data)
-        return Response(ActionItemSerializer(item).data)
+        with transaction.atomic():
+            meeting = lock_meeting_or_404(request, meeting)
+            item = action_item_or_404(meeting, item_id, lock=True)
+            serializer = ActionItemWriteSerializer(
+                data=request.data, partial=True, context={"meeting": meeting}
+            )
+            serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
+            item = edit_action_item(item, by=request.user, **serializer.validated_data)
+            return Response(ActionItemSerializer(item).data)
 
     def delete(self, request, pk, item_id):
         meeting = scoped_meeting_or_404(request, pk)
@@ -2471,7 +2565,8 @@ class DocumentReprocessView(APIView):
     document outside the caller's scope is 404 rather than 403, because a 403 would
     confirm the id names something real (CLAUDE.md invariant 1). Throttled per user in the
     "ingestion" scope the upload and meeting ingest share (D-79), and it holds the same
-    in-flight slot they do (D-85), taken after the 404, the 409 and the 422.
+    in-flight slot they do (D-85), taken after the 404, the 409 and the 422 (but see D-85's order,
+    below, for a row another request holds).
 
     **No stored original is a 422 with ``NO_STORED_ORIGINAL_MESSAGE``, logged** (D-75's note of
     21 October). That covers a blank ``file_path``, a file missing from disk and a
@@ -2479,15 +2574,27 @@ class DocumentReprocessView(APIView):
     rather than ``OSError``. The file is opened here and closed again before
     ``reprocess_document`` opens it inside its transaction, so a missing file is found before
     any chunk is deleted. The cause and the document go to the error log, not to the client.
-    **Not covered:** a file removed between this check and that open still raises inside the
+    **Not covered:** a file removed between this check and that open, by anything but FR-15's
+    delete (which waits for the row lock held across both, D-145), still raises inside the
     transaction, which rolls back and answers 500.
 
-    **A document deleted between the checks here and the lock ``reprocess_document`` takes on its
-    row is the scoped lookup's 404, word for word** (D-143; until then an unhandled 500), with the
-    slot released and nothing written. Named there and not closed: the checks above are answered
-    from what the scoped lookup read. A document deleted before them is still the 409 if that read
-    said Indexed. Otherwise it is the 422 once its stored file has gone, which happens when the
-    deletion commits, and that same 404 while the file is still there.
+    **A document deleted after the scoped lookup and before the route locks its row is that
+    lookup's own 404, word for word**, and nothing is written (D-143, D-145). The status, the stored
+    original, the slot and the reprocess itself are all decided under that lock, from the row as it
+    then stands. ``delete_document`` takes the same lock first and removes the stored file only once
+    it commits, so a deletion that arrives after the lock waits for the reply, and neither the row
+    nor the file can go while the checks run. Until D-145 the checks read what the scoped lookup
+    had read, and a document deleted before them was the 409 if that read said Indexed, or the 422
+    once its stored file had gone.
+
+    **D-85's order is kept without a thread waiting on a busy row** (the security review of
+    ``c812d5b``, finding 1). The lock is first asked for without waiting. Free, the 404, the 409 and
+    the 422 are decided under it, and only then is the slot taken, as before. Held by another
+    request (a reprocess running, a deletion, or a classification, a tag or a summary being written
+    to the document), the slot is taken
+    first, so that this user's second reprocess of a document is the 429 at once, and only then
+    does the route wait for the row and decide the rest under it. In that one case the 429 comes
+    before the 404, the 409 and the 422; it depends only on the caller's own slot.
 
     **It takes no body, and nothing reads one** (D-124). Before D-124, DRF's CSRF check read and
     parsed a JSON body sent here, up to Django's 2.5 MiB ``DATA_UPLOAD_MAX_MEMORY_SIZE``, before the
@@ -2503,6 +2610,44 @@ class DocumentReprocessView(APIView):
         document = get_object_or_404(
             scoped_documents(role_name=permission_scope(request.user)), pk=pk
         )
+        token = None
+        try:
+            with transaction.atomic():
+                # D-145: everything below reads the row under its lock, as it now stands.
+                locked = lock_document_now_or_none(request, document)
+                if locked is None:
+                    # Another request holds the row. The slot first, so this user's second
+                    # request is the 429 at once rather than a thread waiting (D-85, D-145).
+                    token = take_ingestion_slot(request.user)
+                    if token is None:
+                        return ingestion_in_flight()
+                    locked = lock_document_or_404(request, document)
+                document = locked
+                refused = self._refusal(document)
+                if refused is not None:
+                    return refused
+                if token is None:
+                    # D-85: the upload's slot, taken after the 404, the 409 and the 422 above,
+                    # so the document is left exactly as it was when it is refused.
+                    token = take_ingestion_slot(request.user)
+                    if token is None:
+                        return ingestion_in_flight()
+                try:
+                    outcome = reprocess_document(document)
+                except IntegrityError:
+                    # Restoring the content hash collided: the same file was uploaded and
+                    # indexed successfully while this one sat failed.
+                    return Response(
+                        {"detail": DUPLICATE_DOCUMENT_MESSAGE}, status=status.HTTP_409_CONFLICT
+                    )
+                return Response(ingestion_body(outcome), status=outcome.http_status)
+        finally:
+            if token is not None:
+                release_ingestion_slot(request.user, token)
+
+    @staticmethod
+    def _refusal(document):
+        """The 409 or the 422 for ``document``, read under its lock; None if it may be reprocessed."""
         if document.status == DOCUMENT_INDEXED:
             # Re-indexing healthy content is FR-15's business, not a retry's.
             return Response(
@@ -2538,26 +2683,7 @@ class DocumentReprocessView(APIView):
                 {"detail": NO_STORED_ORIGINAL_MESSAGE},
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
-        # D-85: the upload's slot, taken after the 404, the 409 and the 422 above, so the
-        # document is left exactly as it was when it is refused.
-        token = take_ingestion_slot(request.user)
-        if token is None:
-            return ingestion_in_flight()
-        try:
-            outcome = reprocess_document(document)
-        except IntegrityError:
-            # Restoring the content hash collided: the same file was uploaded and
-            # indexed successfully while this one sat failed.
-            return Response(
-                {"detail": DUPLICATE_DOCUMENT_MESSAGE}, status=status.HTTP_409_CONFLICT
-            )
-        except Document.DoesNotExist:
-            # Deleted between the checks above and reprocess_document's lock on the row (D-143):
-            # the scoped lookup's own 404, word for word. Nothing was written.
-            raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
-        finally:
-            release_ingestion_slot(request.user, token)
-        return Response(ingestion_body(outcome), status=outcome.http_status)
+        return None
 
 
 # --- FR-10 classification (D-104, D-105) -----------------------------------------------------

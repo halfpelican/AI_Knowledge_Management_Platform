@@ -30,13 +30,15 @@ from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.base import ContentFile
 
 from apps.api import views
-from apps.api.ingestion_slot import ingestion_slot_key
-from apps.api.views import NO_STORED_ORIGINAL_MESSAGE
+from apps.api.ingestion_slot import ingestion_slot_key, release_ingestion_slot, take_ingestion_slot
+from apps.api.views import ALREADY_INDEXED_MESSAGE, NO_STORED_ORIGINAL_MESSAGE
 from apps.core.constants import (
+    ADMINISTRATOR_ROLE_NAME,
     DOCUMENT_EXTRACTION_FAILED,
     DOCUMENT_INDEXED,
     DOCUMENT_INDEXING_FAILED,
     DOCUMENT_INSUFFICIENT_CONTENT,
+    EMPLOYEE_ROLE_NAME,
     MAXIMUM_EMBED_ATTEMPTS,
     SOURCE_TYPES,
 )
@@ -361,11 +363,12 @@ def test_reprocessing_a_document_with_no_stored_original_is_a_422_and_is_logged(
     assert str(document.id) in error_log_file.read_text(encoding="utf-8")
 
 
-# --- A document deleted while it is reprocessed (D-143) ------------------------------------------
+# --- A document deleted while it is reprocessed (D-143, D-145) -----------------------------------
 #
-# FR-15's delete can land after the reprocess's scoped lookup. Each test runs the real
-# ``delete_document`` at the point it names. The first is the window D-143 closes; the second is one
-# it names and leaves.
+# FR-15's delete can land after the reprocess's scoped lookup. The route locks the row right after
+# that lookup and decides the rest under it (D-145): the status, the stored original, the slot and
+# the reprocess. So the one place a deletion can land is between the lookup and the lock, and each
+# test runs the real ``delete_document`` there. Every one is the lookup's own 404, word for word.
 
 NOT_FOUND = {"detail": "No Document matches the given query."}
 
@@ -375,62 +378,144 @@ def slot_is_free(user):
     return cache.get(ingestion_slot_key(user)) is None
 
 
-def test_reprocessing_a_document_deleted_after_the_file_check_is_the_scoped_404_and_frees_the_slot(
-    session_client, employee, monkeypatch
-):
-    """Deleted after the route's own checks (the scope, the status and the stored original) and
-    before ``reprocess_document`` locks the row. The scoped lookup's 404, word for word: the answer
-    an id naming no document gets. Until D-143 the lock's ``Document.DoesNotExist`` went unhandled
-    and the caller got a 500. Nothing of the document is left, nothing was extracted, and the slot
-    the route took is free again."""
-    document = failed_document_with_an_original(employee)
-    chunk = earlier_attempts_chunk(document)
-    seen = {}
+def act_after_the_lookup(monkeypatch, act):
+    """Run ``act(document)`` right after the route's scoped lookup, before its lock."""
+    looked_up = views.get_object_or_404
 
-    def delete_then_reprocess(target):
-        seen["held"] = not slot_is_free(session_client.user)
-        delete_document(target)
-        return reprocess_document(target)
+    def look_up_then_act(*args, **kwargs):
+        found = looked_up(*args, **kwargs)
+        act(found)
+        return found
 
-    monkeypatch.setattr("apps.api.views.reprocess_document", delete_then_reprocess)
+    monkeypatch.setattr("apps.api.views.get_object_or_404", look_up_then_act)
 
-    response = reprocess(session_client.client, document.id)
-    unknown = reprocess(session_client.client, uuid.uuid4())
 
-    assert seen["held"] is True  # the deletion landed while the route held its slot
+def count_slot_takes(monkeypatch):
+    """How many times the route asks for the caller's slot, counted as it goes."""
+    taken = []
+    take = views.take_ingestion_slot
+
+    def counted(user):
+        taken.append(user)
+        return take(user)
+
+    monkeypatch.setattr("apps.api.views.take_ingestion_slot", counted)
+    return taken
+
+
+def assert_the_scoped_404(client, response, document, chunk=None):
+    unknown = reprocess(client, uuid.uuid4())
     assert response.status_code == unknown.status_code == 404, response.content
     assert response.json() == unknown.json() == NOT_FOUND
     assert not Document.objects.filter(pk=document.pk).exists()
-    assert not ContentChunk.objects.filter(pk=chunk.pk).exists()
     assert not ExtractedContent.objects.exists()
-    assert slot_is_free(session_client.user)
+    if chunk is not None:
+        assert not ContentChunk.objects.filter(pk=chunk.pk).exists()
 
 
-def test_reprocessing_a_document_deleted_before_the_file_check_is_the_no_original_422(
-    session_client, employee, monkeypatch
+@pytest.mark.parametrize("file_goes_too", [False, True], ids=["file_still_on_disk", "file_gone"])
+def test_reprocessing_a_document_deleted_before_its_lock_is_the_scoped_404_and_takes_no_slot(
+    session_client, employee, monkeypatch, file_goes_too
 ):
-    """Named in D-143 and not closed: the deletion lands after the scoped lookup and before the
-    file check, and its stored file goes with it when the deletion commits. The document then has
-    no stored original, so the answer is that 422, which carries nothing of the document. Nothing
-    is extracted, and no slot is taken."""
+    """Nothing of the document is left, nothing was extracted, and no slot was asked for. The
+    deletion removes the stored file once it commits; ``file_gone`` does that by hand, since a
+    test's transaction never commits. Until D-145 the route's checks read what the scoped lookup
+    had read: with the file gone this was the 422 for no stored original, and with the file still
+    there the route went on to ``reprocess_document``, whose lock found no row (until D-143 an
+    unhandled 500)."""
     document = failed_document_with_an_original(employee)
+    chunk = earlier_attempts_chunk(document)
     stored = Path(document.file_path.path)
-    looked_up = views.get_object_or_404
 
-    def look_up_then_delete(*args, **kwargs):
-        found = looked_up(*args, **kwargs)
+    def delete(found):
         delete_document(found)
-        # What the deletion does when it commits. A test's transaction never commits, so its
-        # commit callback never runs.
-        stored.unlink()
-        return found
+        if file_goes_too:
+            stored.unlink()
 
-    monkeypatch.setattr("apps.api.views.get_object_or_404", look_up_then_delete)
+    act_after_the_lookup(monkeypatch, delete)
+    taken = count_slot_takes(monkeypatch)
 
     response = reprocess(session_client.client, document.id)
 
-    assert response.status_code == 422, response.content
-    assert response.json() == {"detail": NO_STORED_ORIGINAL_MESSAGE}
-    assert not Document.objects.filter(pk=document.pk).exists()
-    assert not ExtractedContent.objects.exists()
+    assert taken == []
+    assert_the_scoped_404(session_client.client, response, document, chunk)
     assert slot_is_free(session_client.user)
+
+
+def test_reprocessing_an_indexed_document_deleted_before_its_lock_is_the_scoped_404(
+    session_client, employee, monkeypatch
+):
+    """Until D-145 the status was read from the scoped lookup's copy, and a document it had found
+    Indexed was the 409 for one already indexed, though it had gone."""
+    document = failed_document_with_an_original(employee)
+    Document.objects.filter(pk=document.pk).update(status=DOCUMENT_INDEXED)
+    act_after_the_lookup(monkeypatch, delete_document)
+
+    response = reprocess(session_client.client, document.id)
+
+    assert_the_scoped_404(session_client.client, response, document)
+
+
+def test_reprocessing_a_document_deleted_before_its_lock_while_the_callers_slot_is_held_is_the_404(
+    session_client, employee, monkeypatch
+):
+    """The slot is asked for after the lock and the checks (D-85's order, kept), so a document
+    deleted before the lock is the 404 even while another ingestion of the caller's holds the slot.
+    Until D-145 it was the 429 for an ingestion in flight. The slot is left with its holder."""
+    document = failed_document_with_an_original(employee)
+    holder = take_ingestion_slot(session_client.user)
+    act_after_the_lookup(monkeypatch, delete_document)
+
+    try:
+        response = reprocess(session_client.client, document.id)
+        assert cache.get(ingestion_slot_key(session_client.user)) == holder
+    finally:
+        release_ingestion_slot(session_client.user, holder)
+
+    assert_the_scoped_404(session_client.client, response, document)
+
+
+def test_the_checks_read_the_row_under_its_lock_not_the_lookups_copy(session_client, employee, monkeypatch):
+    """A document that became Indexed after the scoped lookup, by a reprocess that committed in
+    between, is the 409 for one already indexed: the status is read from the locked row, as it now
+    stands (D-145). Read from the lookup's copy, the route would have reprocessed it again."""
+    document = failed_document_with_an_original(employee)
+    act_after_the_lookup(
+        monkeypatch, lambda found: Document.objects.filter(pk=found.pk).update(status=DOCUMENT_INDEXED)
+    )
+    taken = count_slot_takes(monkeypatch)
+
+    response = reprocess(session_client.client, document.id)
+
+    assert response.status_code == 409, response.content
+    assert response.json() == {"detail": ALREADY_INDEXED_MESSAGE}
+    assert taken == []
+    assert not ExtractedContent.objects.exists()
+
+
+def test_a_document_narrowed_out_of_the_callers_scope_before_the_lock_fails_closed(
+    session_client, employee, monkeypatch
+):
+    """The lock reads the document through the caller's scope (D-53, D-145), so a document narrowed
+    to Administrators after the scoped lookup and before the lock is the 404 for an Employee, with
+    no slot asked for. Its mirror: the Administrator, whom it still admits, reaches the checks under
+    the lock, here the 409 for a document already indexed."""
+    document = failed_document_with_an_original(employee)
+    Document.objects.filter(pk=document.pk).update(status=DOCUMENT_INDEXED)
+    act_after_the_lookup(
+        monkeypatch,
+        lambda found: Document.objects.filter(pk=found.pk).update(visible_to_roles=[ADMINISTRATOR_ROLE_NAME]),
+    )
+    taken = count_slot_takes(monkeypatch)
+
+    response = reprocess(session_client.client, document.id)
+
+    assert taken == []
+    if session_client.role_name == EMPLOYEE_ROLE_NAME:
+        unknown = reprocess(session_client.client, uuid.uuid4())
+        assert response.status_code == unknown.status_code == 404, response.content
+        assert response.json() == unknown.json() == NOT_FOUND
+    else:
+        assert response.status_code == 409, response.content
+        assert response.json() == {"detail": ALREADY_INDEXED_MESSAGE}
+    assert Document.objects.filter(pk=document.pk).exists()
