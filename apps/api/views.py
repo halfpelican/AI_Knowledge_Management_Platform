@@ -1593,6 +1593,21 @@ def scoped_document_or_404(request, pk):
     )
 
 
+def lock_document_or_404(document):
+    """The document's row, locked until the caller's transaction ends; the lookup's 404 if gone.
+
+    Call it inside ``transaction.atomic()``, after the scoped lookup and the permission check, and
+    decide everything else under it (D-145). ``delete_document`` locks the same row first, so a
+    deletion either committed before this, and the answer is the 404 an id naming no document
+    gets, or waits until the reply has been decided. The row is read again here, so every check
+    that follows reads it as it now stands, not as the scoped lookup found it.
+    """
+    locked = Document.objects.select_for_update().filter(pk=document.pk).first()
+    if locked is None:
+        raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
+    return locked
+
+
 def require_contribute_content(request, view) -> None:
     """403 unless the caller's role holds ``contribute_content``, checked AFTER the scoped lookup.
 
@@ -2518,15 +2533,17 @@ class DocumentReprocessView(APIView):
     rather than ``OSError``. The file is opened here and closed again before
     ``reprocess_document`` opens it inside its transaction, so a missing file is found before
     any chunk is deleted. The cause and the document go to the error log, not to the client.
-    **Not covered:** a file removed between this check and that open still raises inside the
+    **Not covered:** a file removed between this check and that open, by anything but FR-15's
+    delete (which waits for the row lock held across both, D-145), still raises inside the
     transaction, which rolls back and answers 500.
 
-    **A document deleted between the checks here and the lock ``reprocess_document`` takes on its
-    row is the scoped lookup's 404, word for word** (D-143; until then an unhandled 500), with the
-    slot released and nothing written. Named there and not closed: the checks above are answered
-    from what the scoped lookup read. A document deleted before them is still the 409 if that read
-    said Indexed. Otherwise it is the 422 once its stored file has gone, which happens when the
-    deletion commits, and that same 404 while the file is still there.
+    **A document deleted after the scoped lookup is that lookup's own 404, word for word**, with no
+    slot taken and nothing written (D-143, D-145). The row is locked first, and the status, the
+    stored original, the slot and the reprocess itself are all decided under that lock, from the
+    row as it then stands. ``delete_document`` takes the same lock first and removes the stored
+    file only once it commits, so neither the row nor the file can go while the checks run. Until
+    D-145 the checks read what the scoped lookup had read, and a document deleted before them was
+    the 409 if that read said Indexed, or the 422 once its stored file had gone.
 
     **It takes no body, and nothing reads one** (D-124). Before D-124, DRF's CSRF check read and
     parsed a JSON body sent here, up to Django's 2.5 MiB ``DATA_UPLOAD_MAX_MEMORY_SIZE``, before the
@@ -2542,6 +2559,35 @@ class DocumentReprocessView(APIView):
         document = get_object_or_404(
             scoped_documents(role_name=permission_scope(request.user)), pk=pk
         )
+        token = None
+        try:
+            with transaction.atomic():
+                # D-145: everything below reads the row under its lock, as it now stands.
+                document = lock_document_or_404(document)
+                refused = self._refusal(document)
+                if refused is not None:
+                    return refused
+                # D-85: the upload's slot, taken after the 404, the 409 and the 422 above, so
+                # the document is left exactly as it was when it is refused.
+                token = take_ingestion_slot(request.user)
+                if token is None:
+                    return ingestion_in_flight()
+                try:
+                    outcome = reprocess_document(document)
+                except IntegrityError:
+                    # Restoring the content hash collided: the same file was uploaded and
+                    # indexed successfully while this one sat failed.
+                    return Response(
+                        {"detail": DUPLICATE_DOCUMENT_MESSAGE}, status=status.HTTP_409_CONFLICT
+                    )
+                return Response(ingestion_body(outcome), status=outcome.http_status)
+        finally:
+            if token is not None:
+                release_ingestion_slot(request.user, token)
+
+    @staticmethod
+    def _refusal(document):
+        """The 409 or the 422 for ``document``, read under its lock; None if it may be reprocessed."""
         if document.status == DOCUMENT_INDEXED:
             # Re-indexing healthy content is FR-15's business, not a retry's.
             return Response(
@@ -2577,26 +2623,7 @@ class DocumentReprocessView(APIView):
                 {"detail": NO_STORED_ORIGINAL_MESSAGE},
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
-        # D-85: the upload's slot, taken after the 404, the 409 and the 422 above, so the
-        # document is left exactly as it was when it is refused.
-        token = take_ingestion_slot(request.user)
-        if token is None:
-            return ingestion_in_flight()
-        try:
-            outcome = reprocess_document(document)
-        except IntegrityError:
-            # Restoring the content hash collided: the same file was uploaded and
-            # indexed successfully while this one sat failed.
-            return Response(
-                {"detail": DUPLICATE_DOCUMENT_MESSAGE}, status=status.HTTP_409_CONFLICT
-            )
-        except Document.DoesNotExist:
-            # Deleted between the checks above and reprocess_document's lock on the row (D-143):
-            # the scoped lookup's own 404, word for word. Nothing was written.
-            raise Http404(DOCUMENT_NOT_FOUND_MESSAGE)
-        finally:
-            release_ingestion_slot(request.user, token)
-        return Response(ingestion_body(outcome), status=outcome.http_status)
+        return None
 
 
 # --- FR-10 classification (D-104, D-105) -----------------------------------------------------

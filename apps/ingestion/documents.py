@@ -175,8 +175,9 @@ def reprocess_document(document: Document) -> IngestionOutcome:
     exists.
 
     Raises ``Document.DoesNotExist`` when the document was deleted between the
-    caller's lookup and the lock here, with nothing written. The view answers its
-    scoped lookup's 404 for it (D-143).
+    caller's lookup and the lock here, with nothing written (D-143). The reprocess route
+    locks the row itself before its checks, and answers its scoped lookup's 404 there
+    (D-145), so through the route the lock here is taken again by the same transaction.
     """
     with transaction.atomic():
         # Locked for the duration: two retries of the same document would otherwise
