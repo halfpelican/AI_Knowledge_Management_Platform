@@ -2056,6 +2056,20 @@ def scoped_meeting_or_404(request, pk):
     )
 
 
+def lock_meeting_or_404(meeting):
+    """The meeting's row, locked until the caller's transaction ends; the lookup's 404 if gone.
+
+    ``lock_document_or_404``'s twin (D-145). ``delete_meeting`` locks the same row first, and so do
+    the other writers of a meeting's summary and action items (``request_summary``,
+    ``add_action_item`` and a run's ``_store``), so under this lock the meeting and its items stand
+    still until the reply has been decided.
+    """
+    locked = Meeting.objects.select_for_update().filter(pk=meeting.pk).first()
+    if locked is None:
+        raise Http404(MEETING_NOT_FOUND_MESSAGE)
+    return locked
+
+
 class MeetingDetailView(APIView):
     """``GET /api/meetings/{id}`` — FR-09: "once processed, the stored transcript is
     then viewable in full".
@@ -2111,8 +2125,10 @@ class MeetingDetailView(APIView):
 # the caller's scope and one that does not exist are one 404 (invariant 1). The three that write
 # then check ``contribute_content`` inside the method, after that lookup, as FR-10's routes and the
 # deletes check theirs (D-73's order): a permission class would answer 403 first and confirm the
-# meeting exists. A meeting deleted after that lookup and before ``request_summary`` or
-# ``add_action_item`` locks its row is the same 404, word for word (D-143).
+# meeting exists. The three that write, and the summary POST, then lock the meeting's row
+# (``lock_meeting_or_404``) and decide the rest under it: a meeting deleted before that lock is the
+# lookup's own 404, word for word, and one deleted after it waits until the reply is decided
+# (D-143, D-145).
 
 
 def summary_response(request, view, meeting, *, too_short: bool = False):
@@ -2158,12 +2174,17 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
     (NFR-20), and the body says so. There is no 503 here, because no provider call is made while
     the request is open.
 
-    **A meeting deleted between the POST's scoped lookup and the lock ``request_summary`` takes on
-    its row is the lookup's own 404, word for word** (D-143; until then an unhandled 500). Two
-    windows are named there and not closed, and neither raises: a too-short transcript's 422 is
-    decided before any lock, and the reply is read after the run's transaction commits. A meeting
-    deleted in either is answered from what is left of it, which is nothing: that 422, or a 200,
-    with no run, no summary and no items.
+    **A meeting deleted after the POST's scoped lookup is the lookup's own 404, word for word**
+    (D-143, D-145). The POST holds the meeting's row lock twice:
+
+    - **From the permission check to the run's commit.** The too-short 422, the run and its reply
+      are decided under it. A meeting deleted before it is the 404, with no run written or
+      started.
+    - **While the reply is read.** The run is started as its transaction commits, and a run the
+      server has no room for is queued then, so the reply is read after that commit to report
+      either. A meeting deleted between the two locks is the 404 too, where until D-145 it was a
+      200 with no run, no summary and no items. Its run may already have reached the provider;
+      whatever it stores goes with the meeting.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2177,21 +2198,29 @@ class MeetingSummaryView(ThrottlePostOnlyMixin, APIView):
     def post(self, request, pk):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
-        try:
-            request_summary(meeting, requested_by=request.user)
-        except TranscriptTooShort:
-            # FR-16 Validation: "rejected rather than submitted". Nothing was sent or stored.
-            return summary_response(request, self, meeting, too_short=True)
-        except Meeting.DoesNotExist:
-            # Deleted between the scoped lookup above and request_summary's lock on the row
-            # (D-143): the lookup's own 404, word for word. Nothing was written.
-            raise Http404(MEETING_NOT_FOUND_MESSAGE)
-        return summary_response(request, self, meeting)
+        with transaction.atomic():
+            lock_meeting_or_404(meeting)
+            try:
+                request_summary(meeting, requested_by=request.user)
+            except TranscriptTooShort:
+                # FR-16 Validation: "rejected rather than submitted". Nothing was sent or stored.
+                return summary_response(request, self, meeting, too_short=True)
+        with transaction.atomic():
+            lock_meeting_or_404(meeting)
+            return summary_response(request, self, meeting)
 
 
-def action_item_or_404(meeting, item_id):
-    """The item, if it is one of this meeting's; the meeting lookup's own 404 otherwise."""
-    item = action_items_of(meeting).filter(pk=item_id).first()
+def action_item_or_404(meeting, item_id, *, lock=False):
+    """The item, if it is one of this meeting's; the meeting lookup's own 404 otherwise.
+
+    ``lock=True`` locks the item's row too, until the caller's transaction ends (D-145): the
+    PATCH's, so that the item DELETE, which takes no meeting lock, cannot remove the row between
+    this read and the save.
+    """
+    items = action_items_of(meeting)
+    if lock:
+        items = items.select_for_update(of=("self",))
+    item = items.filter(pk=item_id).first()
     if item is None:
         raise Http404(MEETING_NOT_FOUND_MESSAGE)
     return item
@@ -2215,11 +2244,11 @@ class MeetingActionItemsView(APIView):
     loads them all (D-125's third note). DRF checks the throttle in ``initial()``, before the
     meeting is looked up, so a 429 is the same for every id.
 
-    **A meeting deleted between the scoped lookup and the lock ``add_action_item`` takes on its row
-    is the lookup's own 404, word for word** (D-143; until then an unhandled 500), and no item is
-    written. Named there and not closed: the body is validated before that lock, so an ``owner_id``
-    sent for a meeting deleted by then is the 400 for an owner who cannot read it, since nobody
-    can.
+    **A meeting deleted after the scoped lookup is the lookup's own 404, word for word**, and no
+    item is written (D-143, D-145). The meeting's row is locked after the permission check, and the
+    body, the owner's scope, the cap and the item are all decided under it. Until D-145 the body was
+    validated before any lock, so an ``owner_id`` sent for a meeting deleted by then was the 400
+    for an owner who cannot read it.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2229,17 +2258,15 @@ class MeetingActionItemsView(APIView):
     def post(self, request, pk):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
-        serializer = ActionItemWriteSerializer(data=request.data, context={"meeting": meeting})
-        serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
-        try:
-            item = add_action_item(meeting, by=request.user, **serializer.validated_data)
-        except TooManyActionItems:
-            return Response({"detail": ACTION_ITEM_LIMIT_MESSAGE}, status=status.HTTP_409_CONFLICT)
-        except Meeting.DoesNotExist:
-            # Deleted between the scoped lookup above and add_action_item's lock on the row
-            # (D-143): the lookup's own 404, word for word. No item was written.
-            raise Http404(MEETING_NOT_FOUND_MESSAGE)
-        return Response(ActionItemSerializer(item).data, status=status.HTTP_201_CREATED)
+        with transaction.atomic():
+            meeting = lock_meeting_or_404(meeting)
+            serializer = ActionItemWriteSerializer(data=request.data, context={"meeting": meeting})
+            serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
+            try:
+                item = add_action_item(meeting, by=request.user, **serializer.validated_data)
+            except TooManyActionItems:
+                return Response({"detail": ACTION_ITEM_LIMIT_MESSAGE}, status=status.HTTP_409_CONFLICT)
+            return Response(ActionItemSerializer(item).data, status=status.HTTP_201_CREATED)
 
 
 class MeetingActionItemView(APIView):
@@ -2252,6 +2279,14 @@ class MeetingActionItemView(APIView):
     confirmation FR-16 requires is the page's, since a confirmed request is all a server can see.
     An ``item_id`` that is not one of this meeting's is the meeting lookup's own 404. Both are in
     the "action_items" throttle scope with the add.
+
+    **The PATCH locks the meeting's row, then reads the item under it, locking the item's row too**
+    (D-145). A meeting or an item deleted after the scoped lookup is then the lookup's own 404, and
+    the body and the owner's scope are validated under the lock. An edit and a Regenerate, whose
+    ``_store`` holds the meeting's lock while it replaces the extracted items nobody touched, take
+    turns: an item the Regenerate replaced first is the 404, and an item edited first is kept by
+    it. Until D-145 the PATCH took no lock: a deleted meeting was an unhandled 500, and a deleted
+    item was a 200 whose save re-created it with the edit applied.
     """
 
     permission_classes = [IsAuthenticated]
@@ -2261,11 +2296,15 @@ class MeetingActionItemView(APIView):
     def patch(self, request, pk, item_id):
         meeting = scoped_meeting_or_404(request, pk)
         require_contribute_content(request, self)
-        item = action_item_or_404(meeting, item_id)
-        serializer = ActionItemWriteSerializer(data=request.data, partial=True, context={"meeting": meeting})
-        serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
-        item = edit_action_item(item, by=request.user, **serializer.validated_data)
-        return Response(ActionItemSerializer(item).data)
+        with transaction.atomic():
+            meeting = lock_meeting_or_404(meeting)
+            item = action_item_or_404(meeting, item_id, lock=True)
+            serializer = ActionItemWriteSerializer(
+                data=request.data, partial=True, context={"meeting": meeting}
+            )
+            serializer.is_valid(raise_exception=True)  # 400 in DRF's shape, keyed on the field
+            item = edit_action_item(item, by=request.user, **serializer.validated_data)
+            return Response(ActionItemSerializer(item).data)
 
     def delete(self, request, pk, item_id):
         meeting = scoped_meeting_or_404(request, pk)

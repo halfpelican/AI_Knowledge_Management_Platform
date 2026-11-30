@@ -288,23 +288,24 @@ def request_summary(
 
     A new run supersedes whatever was waiting: an older run's place in the retry queue is given
     up, because the newer result is the one wanted, and a stale Processing run is closed as
-    orphaned. Raises TranscriptTooShort before anything is written.
+    orphaned. Raises TranscriptTooShort before anything is written, decided under the lock from
+    the row as it then stands (D-145).
 
     The run is started by ``transaction.on_commit``, so it never begins inside the caller's
     transaction: called from FR-09's ingestion, it starts only after the meeting and its chunks
     have committed, and not at all if they roll back.
 
     Raises ``Meeting.DoesNotExist`` when the meeting was deleted between the caller's lookup and
-    the lock here, with nothing written. ``POST /api/meetings/{id}/summary`` answers its scoped
-    lookup's 404 for it (D-143).
+    the lock here, with nothing written (D-143). ``POST /api/meetings/{id}/summary`` locks the row
+    itself before calling this, and answers its scoped lookup's 404 there (D-145).
     """
     # Imported here: the runner imports this module for ``run_summary``.
     from apps.meetings.summary_runner import start_summary_run
 
-    if not transcript_is_long_enough(meeting):
-        raise TranscriptTooShort(str(meeting.pk))
     with transaction.atomic():
         locked = Meeting.objects.select_for_update().get(pk=meeting.pk)
+        if not transcript_is_long_enough(locked):
+            raise TranscriptTooShort(str(meeting.pk))
         previous = latest_run(locked)
         in_flight = locked.summaries.filter(status=SUMMARY_PROCESSING).order_by("-run_number").first()
         if in_flight is not None:
@@ -637,7 +638,8 @@ def add_action_item(meeting: Meeting, *, description: str, owner=None, due_date=
     ``by`` is the person adding it, recorded as ``created_by``. Raises ``TooManyActionItems`` at
     MAXIMUM_ACTION_ITEMS_PER_MEETING (the security review of 12 November, D-125's third note), and
     ``Meeting.DoesNotExist`` when the meeting was deleted between the caller's lookup and the lock
-    here, with nothing written: the route answers its scoped lookup's 404 for it (D-143).
+    here, with nothing written (D-143). The route locks the row itself before validating the body,
+    and answers its scoped lookup's 404 there (D-145).
     """
     with transaction.atomic():
         locked = Meeting.objects.select_for_update().get(pk=meeting.pk)
@@ -663,6 +665,11 @@ def edit_action_item(
     ``owner_name`` and ``due_text`` are left as they are: they are what the transcript said, which
     an edit does not change, and the panel shows them beside whatever the person chose. ``by`` is
     the person editing, recorded as ``updated_by`` (D-125's third note).
+
+    **It only ever updates the row** (``force_update``, D-145). The caller holds the meeting's lock
+    and the item's, as the PATCH route does, so the row is there. Were it gone anyway, the save
+    raises ``DatabaseError`` instead of quietly inserting the item again, which a plain ``save()``
+    did until D-145.
     """
     item.updated_by = by
     if description is not UNCHANGED:
@@ -673,5 +680,5 @@ def edit_action_item(
         item.due_date = due_date
     if item.origin == ACTION_ITEM_FROM_AI:
         item.edited = True
-    item.save()
+    item.save(force_update=True)
     return item
