@@ -142,8 +142,10 @@ fix's review the same day found three more ways to get it wrong, all closed:
 
 That last case now fails closed. The read-back is governed by rules rather than by a list of
 the cases found so far, and ``VisibilityCascadeQuerySet.bulk_create``'s docstring states
-them. An upsert that breaks one is refused with ``UpsertCascadeError``, and nothing it would
-have written remains. Each of D-144's later reviews found a case the wording before it
+them. An upsert that breaks one is refused with ``UpsertCascadeError``, and nothing it wrote
+to the database remains; a file a ``FileField`` stored during the INSERT is not removed. The
+rules assume a key value prepares to the same database value every time, as Django's own field
+values do. Each of D-144's later reviews found a case the wording before it
 missed: keys Python compares differently from the database, a NULLS NOT DISTINCT constraint
 on one column and then on several, and an expression given as a key.
 
@@ -250,7 +252,7 @@ def _restamp_stored_scopes(source_type: str, stored) -> None:
 
 
 class UpsertCascadeError(RuntimeError):
-    """An upsert whose rows the cascade could not follow, refused with nothing left written.
+    """An upsert whose rows the cascade could not follow, refused with nothing left in the database.
 
     ``VisibilityCascadeQuerySet.bulk_create`` raises this before the INSERT, for a key the
     database would compute, and inside its ``atomic()``, when the read-back finds fewer rows
@@ -292,7 +294,9 @@ class VisibilityCascadeQuerySet(models.QuerySet):
       filter in between is not updated either.
     - **The read-back is locked** (``SELECT ... FOR UPDATE``). A write to a row read here
       either committed before the read-back, which then sees it, or waits until this
-      transaction commits, and its own cascade runs after this one.
+      transaction commits, and its own cascade runs after this one. If that write also holds
+      a row this transaction has locked, Postgres detects the deadlock and aborts one of the
+      two transactions, which rolls back whole.
 
     Without the first rule, an UPDATE on the filter alone updated a row that was never read,
     so its chunks kept the old scope. That was measured with two connections in D-144's fourth
@@ -351,14 +355,15 @@ class VisibilityCascadeQuerySet(models.QuerySet):
         INSERT has no RETURNING clause at all. A cascade keyed on ``obj.pk`` would look for a
         row that does not exist and re-stamp nothing. **The read-back follows four rules, and
         an upsert that breaks one is refused with** ``UpsertCascadeError``, **leaving nothing
-        written:**
+        it wrote to the database:**
 
         1. An object whose pk or any ``unique_fields`` value is an expression is refused before
            the INSERT. The database computes such a value, and evaluating it again for the
            read-back need not give the same row.
         2. Each object is matched by its key values as they are sent to the database, each
            field's ``get_prep_value``, and the rows written are counted by those values, once
-           each.
+           each. This assumes a value prepares to the same database value every time, as
+           Django's own field values do.
         3. An object with a NULL in its key is matched on its whole key, with its NULL columns
            required to be NULL, and on its own pk.
         4. The read-back must find as many rows as were counted, or the upsert is rolled back
